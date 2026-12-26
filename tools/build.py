@@ -59,8 +59,8 @@ def build(sdk, plugin):
     print(f"{name}.wlm  {len(data)} bytes  {digest}", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run(action, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--sdk", type=Path, default=os.getenv("FENESTRA_SDK", ROOT / "sdk"))
     parser.add_argument("--check-sdk", action="store_true")
     parser.add_argument("plugins", nargs="*")
@@ -75,11 +75,11 @@ def main():
     if not available:
         parser.error("no plugin descriptors found")
     for name in args.plugins or available:
-        build(sdk, available[name])
+        action(sdk, available[name])
 
 
 if __name__ == "__main__":
     try:
-        main()
+        run(build, __doc__)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
