@@ -1,0 +1,16 @@
+/build/
+/sdk/
+*.wlm
+*.elf
+*.o
+*.bin
+*.bi
+*.img
+*.raw
+*.log
+*.zplugin
+*.zip
+*.bundle
+__pycache__/
+.venv/
+.DS_Store
