@@ -15,6 +15,7 @@ REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
 
 
 def check_sdk(sdk):
+    sdk = sdk.resolve()
     path = sdk / "SDK-INVENTORY.json"
     inventory = json.loads(path.read_bytes())
     if inventory["schema"] != "fenestra.sdk/v1":
