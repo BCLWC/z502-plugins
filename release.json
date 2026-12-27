@@ -42,6 +42,22 @@
       "source_dir": "plugins/highlight"
     },
     {
+      "name": "hud_demo",
+      "id": "huddemo",
+      "feature": "z502.huddemo",
+      "version": "0.1.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.display.scene"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/hud_demo",
+      "maintainers": [
+        "@BCLWC"
+      ]
+    },
+    {
       "name": "language",
       "id": "language",
       "feature": "z502.language",
