@@ -49,7 +49,8 @@ static uint8_t table[33 * 33 * 33 * 6], in_use[sizeof(table)];
 static uint32_t staged, want_bytes, use_bytes, use_crc, lut_bound, menu_bound, commits, swap;
 static ColorLutStatus cam;
 static ColorLutLiveStatus view;     /* live view */
-static uint32_t view_asks, view_gone;
+static uint32_t view_asks, view_gone;       /* the second: the camera has no time for it */
+static uint32_t held;                       /* memory for live view. COMMIT keeps it, only LIVE gives it back */
 
 /* ---- menu ---- */
 static char shown[FX_Z63_MENU2_LIST_MAX][64];
@@ -87,7 +88,7 @@ static uint32_t answer(FxServiceReply *a) {
     if (op == FX_BIND_CLOSE) {
         if (Q.arg[1] == LUT_TOKEN) {
             assert(lut_bound);
-            lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
+            held = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
             return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
         }
         if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
@@ -197,12 +198,16 @@ static uint32_t answer(FxServiceReply *a) {
         memcpy(&c, Q.data, sizeof(c));
         assert(c.on <= 1 && !c.reserved && use_bytes);
         if (refused(OP_LIVE)) return fail_result;
-        ++view_asks;
+        view_asks += !c.on || !view.on;         /* those that change something */
         view.total = 4129;
-        if (!c.on) view.on = view.built = view_gone = view.skip = 0;
-        else {
+        if (!c.on) held = view.on = view.built = view_gone = view.skip = 0;
+        else if (view_gone) {
+            held = view.on = view.built = 0;
+            view.skip = COLOR_LUT_SKIP_SLOW;
+        } else {
+            held = 1;
             view.built = view.built + 256 < view.total ? view.built + 256 : view.total;
-            view.on = view.built == view.total && !view_gone;
+            view.on = view.built == view.total;
         }
         memcpy(a->data, &view, sizeof(view));
         a->bytes = sizeof(view);
@@ -257,6 +262,7 @@ static void start(void) {
 }
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
 static void steps_of(unsigned n) { while (n--) assert(!step()); }
+static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); assert(!run()); }
 static void expect(uint32_t row, const char *text) {
     if (strcmp(shown[row], text)) { printf("row %u: \"%s\", expected \"%s\"\n", row, shown[row], text); assert(0); }
 }
@@ -330,27 +336,27 @@ int main(void) {
     pick(TONES);
     assert(view.on && view_asks == 34);
     pick(COUNTS);
-    assert(view.on && view_asks == 35);
+    assert(view.on && view_asks == 34);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
-    assert(!view.on && view_asks == 36 && lut_bound);
+    assert(!view.on && view_asks == 35 && lut_bound);
     pick(ONE_);
-    assert(!view.on && view_asks == 36);
+    assert(!view.on && view_asks == 35);
     /* without a recipe it is only remembered */
     pick(0);
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
     expect(0, "* Off");
-    assert(view_asks == 36 && !lut_bound);
+    assert(view_asks == 35 && !lut_bound);
     pick(ONE_);
-    assert(view.on && view_asks == 53);
+    assert(view.on && view_asks == 52);
     /* What goes wrong there does not touch the recipe, and the next choice tries again. */
     static const struct { uint32_t result; const char *text; } blind[] = {
         {FX_BUDGET, "  Live view: no memory"}, {FX_STATE, "  Live view: not here"}, {FX_ARGUMENT, "  Live view: not here"},
         {FX_BUSY, "  Live view: busy"}, {FX_BOUNDS, "  Live view: failed"}};
     for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) {
         pick(TONES);
-        fail(OP_LIVE, blind[i].result, TRIES + 1);
+        fail(OP_LIVE, blind[i].result, TRIES + 3);
         pick(ONE_);
         expect(LIVE_, blind[i].text);
         expect(0, "  Off");
@@ -370,15 +376,87 @@ int main(void) {
     expect(ONE_, "* One");
     assert(view.on);
     /* the camera had no time for it */
+    rest(20000);
+    expect(LIVE_, "  Live view: on");
     view_gone = 1;
-    view.on = 0;
-    view.skip = COLOR_LUT_SKIP_SLOW;
-    pick(COUNTS);
+    held = view.on = view.built = 0;
+    rest(1100);                                 /* nobody has to press anything */
     expect(LIVE_, "  Live view: too slow");
     expect(ONE_, "* One");
-    assert(!view.on && !view.built);
+    assert(!view.on && !held && !s.held);
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
+    assert(view.on);
+    /* the camera took it for the memory of a new table, which then did not come: it is made again */
+    held = view.on = view.built = 0;
+    rest(1100);
+    expect(LIVE_, "  Live view: on");
+    assert(view.on && held);
+    /* the switch is used while a recipe is loading, which then fails or not: the list tells the truth, no memory is kept */
+    for (int on = 0; on < 2; ++on) for (int fails = 0; fails < 2; ++fails) {
+        if (s.live == (uint32_t)on) pick(LIVE_);
+        pick(TONES);
+        assert(view.on == (uint32_t)!on && held == (uint32_t)!on);
+        s.cube[0].grid = s.cube[1].grid = 0;
+        press(BOTH);
+        while (s.phase != CHUNK) assert(!step());
+        press(LIVE_);
+        while (event_count || s.looking) assert(!step());
+        assert(s.live == (uint32_t)on && s.job == RECIPE);
+        waiting = 0;
+        if (fails) fail(OP_CHUNK, FX_BOUNDS, 1);
+        assert(!run());
+        expect(LIVE_, on ? "  Live view: on" : "  Live view: off");
+        expect(fails ? TONES : BOTH, fails ? "* Tones" : "* Both");
+        assert(view.on == (uint32_t)on && held == (uint32_t)on);
+    }
+    /* the camera is busy for long when it is switched off: later, and the menu works meanwhile */
+    fail(OP_LIVE, FX_BUSY, TRIES + 5);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: ending");
+    assert(view.on && held);
+    pick(COUNTS);
+    rest(8000);
+    expect(LIVE_, "  Live view: off");
+    assert(!view.on && !held && !fail_times);
+    /* the same in the middle of the preparation */
+    press(LIVE_);
+    while (!held) assert(!step());
+    waiting = 0;
+    fail(OP_LIVE, FX_BUSY, TRIES + 3);
+    assert(!run());
+    expect(LIVE_, "  Live view: busy");
+    fail(0, 0, 0);
+    assert(!view.on && held);
+    rest(1100);
+    expect(LIVE_, "  Live view: busy");
+    assert(!view.on && !held);
+    /* "ending", and on again before it has ended */
+    pick(LIVE_);
+    assert(view.on);
+    fail(OP_LIVE, FX_BUSY, TRIES + 3);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: ending");
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: on");
+    rest(3000);
+    assert(view.on);
+    /* an older Port is asked once, not every second */
+    pick(LIVE_);
+    fail(OP_LIVE, FX_ARGUMENT, 99);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: not here");
+    rest(5000);
+    assert(fail_times == 98);
+    fail(0, 0, 0);
+    /* the main switch, noticed while asking for live view */
+    pick(LIVE_);
+    fail(OP_LIVE, FX_STALE, 1);
+    rest(1100);
+    expect(0, "* Off (switched off)");
+    assert(!lut_bound);
+    pick(ONE_);
+    assert(view.on);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
     opens = 0;

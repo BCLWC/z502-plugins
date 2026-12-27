@@ -15,10 +15,11 @@ _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "mark
 _Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit the list");
 _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
+enum { NOT_AS_SHOWN = 2 };
 enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
              SERVICE, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE };
 enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH };
-enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED };
+enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED, VIEW_ENDING };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
@@ -36,6 +37,7 @@ static struct {
     uint32_t old_list, ignored;             /* choices up to the next FX_EMPTY were made on the list before */
     uint32_t reopened;
     uint32_t live, built;                   /* the recipe in live view too: wanted, and how much of it is ready */
+    uint32_t held;                          /* the camera has something for live view: a preview, or memory for it */
     enum View view;                         /* why it is off */
     ColorLutStatus status;
     char cube_name[2][RECIPE_FILE];         /* what cube[] holds */
@@ -121,7 +123,7 @@ static void label(uint32_t i, Text t) {
         copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
     }
     else if (i == live_row()) {
-        static const char *const why[] = {"off", "busy", "no memory", "not here", "too slow", "failed"};
+        static const char *const why[] = {"off", "busy", "no memory", "not here", "too slow", "failed", "ending"};
         add(t, add(t, 2u, "Live view: "), s.live ? "on" : why[s.view]);
     }
     else if (i == load_row()) add(t, 2u, n ? "Reload list" : "Load list");
@@ -152,6 +154,8 @@ static const char *missing(void) {
     return 0;
 }
 
+static void show_list(void) { s.phase = LIST; s.list_at = 0; }
+
 static void next(void) {
     s.tries = 0;
     /* a new list starts with the camera's own colours */
@@ -162,7 +166,9 @@ static void next(void) {
     else if (s.job == STATUS) s.phase = s.service ? QUERY : SERVICE;
     /* Closing makes the camera use its own colours and gives back all memory. */
     else if (s.service && !s.active) s.phase = SERVICE_DONE;
-    else { s.phase = LIST; s.list_at = 0; }
+    /* the switch was used while a recipe was loading, or the camera could not do it */
+    else if (s.service && s.live != s.held) { s.phase = LIVE; s.built = 0; }
+    else show_list();
 }
 
 /* The recipe in use stays in use: the camera changes tables only when a new one is complete. */
@@ -188,9 +194,8 @@ static void choose(uint32_t row) {
     if (row >= rows()) { next(); return; }      /* the list got shorter meanwhile */
     if (row == live_row()) {
         turn_live();
-        s.tries = 0;
+        next();
         if (s.active && s.service) s.phase = LIVE;
-        else next();
         return;
     }
     if (row > load_row()) s.job = STATUS;
@@ -207,7 +212,7 @@ static void choose(uint32_t row) {
             s.status_known = 0;
         }
     }
-    if (s.job == RECIPE) { s.phase = LIST; s.list_at = 0; }     /* show the mark first */
+    if (s.job == RECIPE) show_list();           /* show the mark first */
     else next();
 }
 
@@ -334,6 +339,7 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case LIVE: {
         const ColorLutLive v = {s.live, 0u};
+        if (s.live) s.held = 1u;
         return bind(api, s.service, COLOR_LUT_LIVE, &v, sizeof(v));
     }
     case QUERY:
@@ -355,10 +361,19 @@ static void error(uint32_t result) {
         note = SWITCHED_OFF;
     }
     else if (s.phase == LIVE) {     /* only the preview: the recipe is in use for photos */
-        s.live = 0;
-        s.view = result == FX_BUSY ? VIEW_BUSY : result == FX_BUDGET ? VIEW_MEMORY :
-                 result == FX_ARGUMENT || result == FX_STATE ? VIEW_MISSING : VIEW_FAILED;
         s.job = IDLE;
+        if (result == FX_BUSY) {    /* watch() ends it as soon as the camera has time */
+            s.view = s.live ? VIEW_BUSY : VIEW_ENDING;
+            s.live = 0;
+            s.tries = 0;
+            show_list();
+            return;
+        }
+        /* an older Port does not know the request, and one that refuses to end it has nothing to give back */
+        if (!s.live || result == FX_ARGUMENT) s.held = 0;
+        if (s.live) s.view = result == FX_BUDGET ? VIEW_MEMORY :
+                 result == FX_ARGUMENT || result == FX_STATE ? VIEW_MISSING : VIEW_FAILED;
+        s.live = 0;
         next();
         return;
     }
@@ -419,15 +434,27 @@ static int look(const FxServiceReply *reply) {
     return 1;
 }
 
-/* Is the table still in use? The list is sent again only if it is not. */
+/* Is the table still in use, and in live view as the list says? The list is sent again only if not. */
 static int watch(const FxServiceReply *reply) {
     ColorLutStatus now;
     s.watched = s.now;
+    if (s.phase == LIVE) {
+        ColorLutLiveStatus v = {0};
+        if (reply->result == FX_OK) {
+            if (reply->bytes != sizeof(v)) return 0;
+            copy(&v, reply->data, sizeof(v));
+        }
+        s.job = IDLE;
+        if (reply->result == FX_BUSY || (reply->result == FX_OK && s.live && v.on)) { s.phase = POLL; return 1; }
+        s.tries = s.built = 0;
+        return NOT_AS_SHOWN;
+    }
     if (reply->result == FX_OK) {
         if (reply->bytes != sizeof(now)) return 0;
         copy(&now, reply->data, sizeof(now));
     }
     if (reply->result == FX_BUSY || (reply->result == FX_OK && now.active_grid)) {
+        if (reply->result == FX_OK && s.held) { s.phase = LIVE; return 1; }
         s.job = IDLE;
         s.phase = POLL;
         return 1;
@@ -440,7 +467,10 @@ static int watch(const FxServiceReply *reply) {
 /* 0: nothing sensible can be done, leave. The Port then takes everything back. */
 static int consume(const FxServiceReply *reply) {
     if (s.looking) return look(reply);
-    if (s.job == WATCH) return watch(reply);
+    if (s.job == WATCH) {
+        const int done = watch(reply);
+        if (done != NOT_AS_SHOWN) return done;
+    }
     if (s.phase == POLL && reply->result == FX_EMPTY) {
         s.tries = 0;
         s.looked = s.now;
@@ -529,9 +559,8 @@ static int consume(const FxServiceReply *reply) {
         if (s.phase == COMMIT) {
             if (s.status.active_crc32 != s.crc || s.status.active_grid != s.bake.grid) return 0;
             s.active = s.chosen;
-            s.built = 0;
         }
-        if (s.live && s.active) { s.phase = LIVE; break; }
+        if (s.live && s.active) { s.phase = LIVE; s.built = 0; break; }
         s.job = IDLE;
         next();
         break;
@@ -546,12 +575,17 @@ static int consume(const FxServiceReply *reply) {
             s.view = v.skip == COLOR_LUT_SKIP_SLOW ? VIEW_SLOW : VIEW_FAILED;
             break;      /* gives the memory back */
         }
+        if (!s.live) {
+            s.held = 0;
+            if (s.view == VIEW_ENDING) s.view = VIEW_FINE;
+        }
         s.job = IDLE;
         next();
         break;
     }
     case SERVICE_DONE:
         s.service = 0;
+        s.held = 0;
         next();
         break;
     }
