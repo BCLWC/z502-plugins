@@ -81,6 +81,19 @@
       "source_dir": "plugins/orientation"
     },
     {
+      "name": "rec_beep",
+      "id": "recbeep",
+      "feature": "z502.rec_beep",
+      "version": "0.1.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.video.rec_beep"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/rec_beep"
+    },
+    {
       "name": "shutter",
       "id": "shuttr",
       "feature": "z502.shutter",
