@@ -11,12 +11,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
+FX_SDK_MENU = 0x100000
 FX_SDK_FILES = 0x040000
 FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
             "include/port_highlight_metering.h", "include/port_module_memory.h", "include/port_power_status.h",
-            "include/port_wav_shutter.h", "include/port_rec_beep.h"}
+            "include/port_wav_shutter.h", "include/port_rec_beep.h",
+            "include/port_scene_view.h", "include/fenestra_scene_sdk.h"}
 
 
 def resolve_host_cc():
@@ -104,7 +106,10 @@ def required_services(spec):
 
 def required_capabilities(spec):
     required = CAPABILITIES
-    if "z63.file" in required_services(spec):
+    services = required_services(spec)
+    if "camera.display.scene" in services:
+        required |= FX_SDK_MENU
+    if "z63.file" in services:
         required |= FX_SDK_FILES
     return required
 

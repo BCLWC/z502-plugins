@@ -81,6 +81,14 @@ class GovernanceTests(unittest.TestCase):
         ordinary = json.loads((ROOT / "plugins/orientation/plugin.json").read_bytes())
         self.assertEqual(build.required_capabilities(ordinary), 0x210000)
 
+    def test_scene_capabilities(self):
+        hud = {"service": "camera.display.scene"}
+        self.assertEqual(build.required_capabilities(hud), 0x310000)
+        self.assertEqual(build.required_capabilities(dict(hud, extra_services=["z63.file"])), 0x350000)
+        self.assertEqual(build.required_capabilities({"service": "z63.file",
+                         "extra_services": ["camera.display.scene"]}), 0x350000)
+        self.assertTrue({"include/port_scene_view.h", "include/fenestra_scene_sdk.h"} <= build.REQUIRED)
+
     def test_zero_conflict_pr_scope_guard(self):
         ok, _ = check_pr.check_paths(["plugins/color_lut/module.c", "plugins/color_lut/README.md"])
         self.assertTrue(ok)
