@@ -1,0 +1,41 @@
+name: Plugin CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Public export sanitization (0 violations)
+        run: python3 -B tools/check_public_export.py
+
+      - name: Validate plugin descriptors and README rules
+        run: python3 -B tools/validate_plugins.py
+
+      - name: Verify release.json sync on main push
+        if: github.event_name == 'push'
+        run: python3 -B tools/validate_plugins.py --check-release
+
+      - name: Enforce zero-conflict single-plugin PR scope
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 -B tools/check_pr.py origin/main
+
+      - name: Run governance and self-contained per-plugin host tests
+        run: python3 -B tests/run.py -v

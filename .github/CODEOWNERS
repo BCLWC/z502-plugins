@@ -1,0 +1,12 @@
+# Root infrastructure and shared files require maintainer review.
+# Plugin collaborators submit PRs scoped strictly to plugins/<name>/.
+* @BCLWC
+/Makefile @BCLWC
+/release.json @BCLWC
+/AGENTS.md @BCLWC
+/CONTRIBUTING.md @BCLWC
+/README.md @BCLWC
+/tools/ @BCLWC
+/common/ @BCLWC
+/tests/ @BCLWC
+/.github/ @BCLWC

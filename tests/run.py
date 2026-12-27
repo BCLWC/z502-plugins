@@ -1,4 +1,5 @@
-"""Exercise the same C entry point as the WLM on a synthetic host exchange."""
+"""Exercise the same C entry point as the WLM on a synthetic host exchange,
+plus repo governance checks and self-contained per-plugin tests under plugins/*/tests/."""
 import json
 import os
 from pathlib import Path
@@ -11,13 +12,104 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build
+import check_pr
 import new_plugin
+import validate_plugins
 
 SDK = Path(os.environ.get("FENESTRA_SDK", ROOT / "sdk")).resolve()
+SDK_AVAILABLE = (SDK / "SDK-INVENTORY.json").is_file()
 CASES = ("cycle", "busy", "unavailable", "bad_data", "invalid_event", "stale",
          "stopping", "bad_api", "retry_limit", "close_error")
 
 
+def _clean_host_env():
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")}
+    if SDK_AVAILABLE:
+        env["FENESTRA_SDK"] = str(SDK)
+    env["FENESTRA_HOST_CC"] = build.resolve_host_cc()
+    return env
+
+
+def run_plugin_local_tests(plugin_dir: Path, *, sdk: Path | None = None) -> int:
+    """Compile/run self-contained test_*.c and test_*.py under plugins/<name>/tests/."""
+    tests_dir = plugin_dir / "tests"
+    if not tests_dir.is_dir():
+        return 0
+    host_cc = build.resolve_host_cc()
+    env = _clean_host_env()
+    executed = 0
+    with tempfile.TemporaryDirectory(prefix=f"z502-{plugin_dir.name}-") as temp:
+        for c_test in sorted(tests_dir.glob("test_*.c")):
+            exe = Path(temp) / c_test.stem
+            cmd = [host_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                   "-I", str(plugin_dir)]
+            if sdk is not None and (sdk / "include").is_dir():
+                cmd.extend(["-I", str(sdk / "include")])
+            cmd.extend([str(c_test), "-o", str(exe)])
+            subprocess.run(cmd, env=env, check=True, timeout=30)
+            subprocess.run([str(exe)], env=env, check=True, timeout=15)
+            executed += 1
+        for py_test in sorted(tests_dir.glob("test_*.py")):
+            subprocess.run([sys.executable, "-B", str(py_test)],
+                           cwd=plugin_dir, env=env, check=True, timeout=30)
+            executed += 1
+    return executed
+
+
+class GovernanceTests(unittest.TestCase):
+    """SDK-independent repository, schema, PR-scope, and scaffold checks."""
+
+    def test_fat83_id_and_custom_menu_metadata(self):
+        self.assertEqual(build.validate_package_id("lut"), "lut")
+        self.assertEqual(build.validate_package_id("lut_v1"), "lut_v1")
+        for bad in ("", "toolongid", "BadCase", "a-b", "a.b"):
+            with self.assertRaises(ValueError):
+                build.validate_package_id(bad)
+        custom = {"id": "lut", "service": "camera.color.lut", "menu": "custom",
+                  "extra_services": ["z63.file"]}
+        self.assertIsNone(build.entry_source(custom))
+        self.assertEqual(build.required_services(custom),
+                         ["z63.menu", "camera.color.lut", "z63.file"])
+
+    def test_zero_conflict_pr_scope_guard(self):
+        ok, _ = check_pr.check_paths(["plugins/color_lut/module.c", "plugins/color_lut/README.md"])
+        self.assertTrue(ok)
+        ok, msg = check_pr.check_paths(["plugins/color_lut/module.c", "release.json"])
+        self.assertFalse(ok)
+        self.assertIn("release.json", msg)
+        ok, msg = check_pr.check_paths(["plugins/color_lut/module.c", "plugins/grid/module.c"])
+        self.assertFalse(ok)
+        self.assertIn("multiple", msg)
+        ok, _ = check_pr.check_paths(["Makefile", "tools/build.py"], infra=True)
+        self.assertTrue(ok)
+
+    def test_validate_plugins_and_release_json_schema(self):
+        manifest = validate_plugins.build_release_manifest(ROOT)
+        self.assertGreaterEqual(len(manifest["plugins"]), 6)
+        release_path = ROOT / "release.json"
+        if release_path.is_file():
+            actual = json.loads(release_path.read_text(encoding="utf-8"))
+            self.assertEqual(actual.get("schema"), "z502.release/v1")
+            self.assertIsInstance(actual.get("plugins"), list)
+
+    def test_new_plugin_scaffold_is_valid_and_runs_local_smoke_test(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out_dir = Path(temp) / "plugins"
+            created = new_plugin.scaffold(
+                out_dir, name="color_lut", pkg_id="colorlut",
+                service="camera.color.lut", menu="list", category="photo",
+                maintainer="@tester", with_file_io=True,
+            )
+            entry = validate_plugins.validate_plugin_dir(created, require_readme=True)
+            self.assertEqual(entry["id"], "colorlut")
+            self.assertEqual(entry["maintainers"], ["@tester"])
+            self.assertEqual(entry["required_services"],
+                             ["z63.menu", "camera.color.lut", "z63.file"])
+            self.assertEqual(run_plugin_local_tests(created), 1)
+
+
+@unittest.skipUnless(SDK_AVAILABLE, "standalone Fenestra SDK required (set FENESTRA_SDK)")
 class StandaloneTests(unittest.TestCase):
     def test_inventory_rejects_mutated_header(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -52,33 +144,6 @@ class StandaloneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "port_grid.h"):
                 build.check_sdk(path)
 
-    def test_fat83_id_and_custom_menu_metadata(self):
-        self.assertEqual(build.validate_package_id("lut"), "lut")
-        self.assertEqual(build.validate_package_id("lut_v1"), "lut_v1")
-        for bad in ("", "toolongid", "BadCase", "a-b", "a.b"):
-            with self.assertRaises(ValueError):
-                build.validate_package_id(bad)
-        custom = {"id": "lut", "service": "camera.color.lut", "menu": "custom",
-                  "extra_services": ["z63.file"]}
-        self.assertIsNone(build.entry_source(custom))
-        self.assertEqual(build.required_services(custom),
-                         ["z63.menu", "camera.color.lut", "z63.file"])
-
-    def test_new_plugin_scaffold_generates_valid_descriptor(self):
-        with tempfile.TemporaryDirectory() as temp:
-            out_dir = Path(temp) / "plugins"
-            created = new_plugin.scaffold(
-                out_dir, name="color_lut", pkg_id="colorlut",
-                service="camera.color.lut", menu="list", category="photo",
-                with_file_io=True,
-            )
-            desc = json.loads((created / "plugin.json").read_text(encoding="utf-8"))
-            self.assertEqual(desc["id"], "colorlut")
-            self.assertEqual(desc["service"], "camera.color.lut")
-            self.assertEqual(desc["menu"], "list")
-            self.assertEqual(desc["extra_services"], ["z63.file"])
-            self.assertTrue((created / "module.c").is_file())
-
 
 def make_test(directory, case):
     def run_case(self):
@@ -88,6 +153,13 @@ def make_test(directory, case):
     return run_case
 
 
+def make_local_test(directory):
+    def run_local(self):
+        run_plugin_local_tests(directory, sdk=SDK if SDK_AVAILABLE else None)
+    return run_local
+
+
+@unittest.skipUnless(SDK_AVAILABLE, "standalone Fenestra SDK required (set FENESTRA_SDK)")
 class PluginTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -96,8 +168,7 @@ class PluginTests(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         cls.binaries = {}
         host_cc = build.resolve_host_cc()
-        clean_env = {k: v for k, v in os.environ.items()
-                     if k not in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")}
+        clean_env = _clean_host_env()
         for directory in directories:
             descriptor = json.loads((directory / "plugin.json").read_bytes())
             if descriptor.get("menu") == "custom":
@@ -112,15 +183,23 @@ class PluginTests(unittest.TestCase):
             cls.binaries[directory.name] = exe
 
 
+class PluginLocalTests(unittest.TestCase):
+    """Auto-discovered per-plugin self-contained tests under plugins/<name>/tests/."""
+
+
 directories = sorted(p.parent for p in (ROOT / "plugins").glob("*/plugin.json"))
 for directory in directories:
-    extra = ("bad_choice", "off_idle", "wrong_direction", "taken", "reserved",
-             "bad_posture", "set_error") if directory.name == "orientation" else ()
-    if directory.name == "highlight":
-        extra = ("bad_choice", "off_idle", "wrong_offset", "taken", "reserved",
-                 "bad_photo", "bad_video", "bad_limit", "set_error")
-    for case in CASES + extra:
-        setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
+    descriptor = json.loads((directory / "plugin.json").read_bytes())
+    if descriptor.get("menu") != "custom":
+        extra = ("bad_choice", "off_idle", "wrong_direction", "taken", "reserved",
+                 "bad_posture", "set_error") if directory.name == "orientation" else ()
+        if directory.name == "highlight":
+            extra = ("bad_choice", "off_idle", "wrong_offset", "taken", "reserved",
+                     "bad_photo", "bad_video", "bad_limit", "set_error")
+        for case in CASES + extra:
+            setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
+    if (directory / "tests").is_dir():
+        setattr(PluginLocalTests, f"test_{directory.name}_local_tests", make_local_test(directory))
 
 if __name__ == "__main__":
     unittest.main()

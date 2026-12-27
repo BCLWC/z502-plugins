@@ -1,0 +1,84 @@
+{
+  "schema": "z502.release/v1",
+  "generated_by": "tools/validate_plugins.py --gen-release",
+  "plugins": [
+    {
+      "name": "battery",
+      "id": "battery",
+      "feature": "z502.battery",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.power.status"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/battery"
+    },
+    {
+      "name": "grid",
+      "id": "grid",
+      "feature": "z502.grid",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.display.grid"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/grid"
+    },
+    {
+      "name": "highlight",
+      "id": "hilight",
+      "feature": "z502.highlight",
+      "version": "0.1.0",
+      "menu": "list",
+      "required_services": [
+        "z63.menu",
+        "camera.exposure.highlight"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/highlight"
+    },
+    {
+      "name": "language",
+      "id": "language",
+      "feature": "z502.language",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.system.language"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/language"
+    },
+    {
+      "name": "memory",
+      "id": "memory",
+      "feature": "z502.memory",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "module.memory"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/memory"
+    },
+    {
+      "name": "orientation",
+      "id": "orient",
+      "feature": "z502.orientation",
+      "version": "0.1.0",
+      "menu": "list",
+      "required_services": [
+        "z63.menu",
+        "camera.video.orientation"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/orientation"
+    }
+  ]
+}
