@@ -71,6 +71,15 @@ class GovernanceTests(unittest.TestCase):
         self.assertIsNone(build.entry_source(custom))
         self.assertEqual(build.required_services(custom),
                          ["z63.menu", "camera.color.lut", "z63.file"])
+        self.assertEqual(build.required_capabilities(custom), 0x250000)
+        shutter = json.loads((ROOT / "plugins/shutter/plugin.json").read_bytes())
+        self.assertEqual(shutter["id"], "shuttr")
+        self.assertEqual(build.entry_source(shutter), ROOT / "common/wav.c")
+        self.assertEqual(build.required_services(shutter),
+                         ["z63.menu", "camera.photo.wav_shutter", "z63.file"])
+        self.assertEqual(build.required_capabilities(shutter), 0x250000)
+        ordinary = json.loads((ROOT / "plugins/orientation/plugin.json").read_bytes())
+        self.assertEqual(build.required_capabilities(ordinary), 0x210000)
 
     def test_zero_conflict_pr_scope_guard(self):
         ok, _ = check_pr.check_paths(["plugins/color_lut/module.c", "plugins/color_lut/README.md"])
@@ -173,11 +182,12 @@ class PluginTests(unittest.TestCase):
             descriptor = json.loads((directory / "plugin.json").read_bytes())
             if descriptor.get("menu") == "custom":
                 continue
+            harness = "tests/wav_exchange.c" if descriptor.get("menu") == "wav" else "tests/exchange.c"
             exe = Path(temp.name) / directory.name
             srcs = [str(s) for s in build.plugin_sources(directory, descriptor)]
             subprocess.run([host_cc, "-std=c11", "-O2", "-Wall",
                             "-Wextra", "-Werror", "-Wconversion", "-Wshadow",
-                            "-I", str(SDK / "include"), str(ROOT / "tests/exchange.c"),
+                            "-I", str(SDK / "include"), str(ROOT / harness),
                             *srcs, str(directory / "module.c"),
                             "-o", str(exe)], env=clean_env, check=True)
             cls.binaries[directory.name] = exe
@@ -188,6 +198,11 @@ class PluginLocalTests(unittest.TestCase):
 
 
 directories = sorted(p.parent for p in (ROOT / "plugins").glob("*/plugin.json"))
+WAV_CASES = ("cycle", "busy", "bad_wav", "bad_data", "rates", "truncated", "oversize", "unavailable",
+             "publish_refused", "query_mismatch", "query_refused", "preview_refused", "invalid_event",
+             "stale", "stopping", "bad_api", "retry_limit", "close_error", "eight", "volume",
+             "manifest", "manifest_bad_name", "manifest_duplicate", "manifest_nine", "manifest_too_long",
+             "short_dir")
 for directory in directories:
     descriptor = json.loads((directory / "plugin.json").read_bytes())
     if descriptor.get("menu") != "custom":
@@ -196,7 +211,8 @@ for directory in directories:
         if directory.name == "highlight":
             extra = ("bad_choice", "off_idle", "wrong_offset", "taken", "reserved",
                      "bad_photo", "bad_video", "bad_limit", "set_error")
-        for case in CASES + extra:
+        cases = WAV_CASES if directory.name == "shutter" else CASES + extra
+        for case in cases:
             setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
     if (directory / "tests").is_dir():
         setattr(PluginLocalTests, f"test_{directory.name}_local_tests", make_local_test(directory))

@@ -79,6 +79,20 @@
       ],
       "default_state": "disabled",
       "source_dir": "plugins/orientation"
+    },
+    {
+      "name": "shutter",
+      "id": "shuttr",
+      "feature": "z502.shutter",
+      "version": "0.2.0",
+      "menu": "wav",
+      "required_services": [
+        "z63.menu",
+        "camera.photo.wav_shutter",
+        "z63.file"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/shutter"
     }
   ]
 }

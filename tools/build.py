@@ -11,10 +11,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
+FX_SDK_FILES = 0x040000
 FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
-            "include/port_highlight_metering.h", "include/port_module_memory.h", "include/port_power_status.h"}
+            "include/port_highlight_metering.h", "include/port_module_memory.h", "include/port_power_status.h",
+            "include/port_wav_shutter.h"}
 
 
 def resolve_host_cc():
@@ -67,11 +69,13 @@ def entry_source(spec):
     menu = spec.get("menu", "toggle")
     if menu == "custom":
         return None
+    if menu == "wav":
+        return ROOT / "common" / "wav.c"
     if menu == "list":
         return ROOT / "common" / "list.c"
     if menu in ("toggle", None, ""):
         return ROOT / "common" / "plugin.c"
-    raise ValueError(f"unsupported menu kind {menu!r} (expected toggle, list, or custom)")
+    raise ValueError(f"unsupported menu kind {menu!r} (expected toggle, list, wav, or custom)")
 
 
 def plugin_sources(plugin, spec):
@@ -90,21 +94,31 @@ def plugin_sources(plugin, spec):
 
 def required_services(spec):
     services = ["z63.menu", spec["service"]]
+    if spec.get("menu") == "wav" and "z63.file" not in services:
+        services.append("z63.file")
     for extra in spec.get("extra_services", []):
         if extra and extra not in services:
             services.append(extra)
     return services
 
 
+def required_capabilities(spec):
+    required = CAPABILITIES
+    if "z63.file" in required_services(spec):
+        required |= FX_SDK_FILES
+    return required
+
+
 def build(sdk, plugin):
     spec = json.loads((plugin / "plugin.json").read_bytes())
     name = validate_package_id(spec.get("id", plugin.name))
     out = ROOT / "build" / plugin.name
+    capabilities = required_capabilities(spec)
     cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c")]
     for src in plugin_sources(plugin, spec):
         cmd.extend(["--source", str(src)])
     cmd.extend(["--portable", "--id", name,
-                "--required", hex(CAPABILITIES), "--period-ms", "125",
+                "--required", hex(capabilities), "--period-ms", "125",
                 "--version", spec["version"], "--feature-id", spec["feature"]])
     for svc in required_services(spec):
         cmd.extend(["--requires", "service:" + svc])
@@ -118,7 +132,8 @@ def build(sdk, plugin):
     digest = hashlib.sha256(data).hexdigest()
     manifest = json.loads((out / info["manifest"]).read_bytes())
     if (manifest["file"] != name + ".wlm" or manifest["package_id"] != name
-            or not info["portable"] or pre["entry_abi"] != 1 or pre["required"] != CAPABILITIES
+            or not info["portable"] or pre["entry_abi"] != 1 or pre["required"] != capabilities
+            or manifest["required_capabilities"] != capabilities
             or pre["budget_ms"] != 100 or digest != manifest["sha256"]):
         raise ValueError(f"failed preflight for {name}")
     print(f"{name}.wlm  {len(data)} bytes  {digest}", flush=True)
