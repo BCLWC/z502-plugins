@@ -16,6 +16,23 @@
       "source_dir": "plugins/battery"
     },
     {
+      "name": "color_lut",
+      "id": "colorlut",
+      "feature": "z502.color_lut",
+      "version": "0.1.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.color.lut",
+        "z63.file"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/color_lut",
+      "maintainers": [
+        "@JackyHii"
+      ]
+    },
+    {
       "name": "grid",
       "id": "grid",
       "feature": "z502.grid",
