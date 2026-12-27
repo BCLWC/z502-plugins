@@ -8,7 +8,7 @@
 
 #define FOLDER "LUTS\\"
 enum { LOOK_MS = 250, WATCH_MS = 1000 };
-enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 3 };
+enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 4 };
 enum { NODES = COLOR_LUT_CHUNK_MAX / COLOR_LUT_NODE_BYTES };
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
@@ -16,8 +16,9 @@ _Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit th
 _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
-             SERVICE, BEGIN, CHUNK, COMMIT, QUERY, SERVICE_DONE };
+             SERVICE, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE };
 enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH };
+enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
@@ -34,6 +35,8 @@ static struct {
     uint32_t looking;                       /* asks for a choice while a recipe is loading */
     uint32_t old_list, ignored;             /* choices up to the next FX_EMPTY were made on the list before */
     uint32_t reopened;
+    uint32_t live, built;                   /* the recipe in live view too: wanted, and how much of it is ready */
+    enum View view;                         /* why it is off */
     ColorLutStatus status;
     char cube_name[2][RECIPE_FILE];         /* what cube[] holds */
     Recipes recipes;
@@ -67,6 +70,10 @@ static uint32_t add_number(Text t, uint32_t at, uint32_t v) {
 }
 
 static uint32_t rows(void) { return 1u + s.recipes.count + (s.recipes.count ? (uint32_t)EXTRA : 1u); }
+
+/* without recipes there is only one row after "Off" */
+static uint32_t live_row(void) { return s.recipes.count ? s.recipes.count + 1u : NONE; }
+static uint32_t load_row(void) { return s.recipes.count ? s.recipes.count + 2u : 1u; }
 
 static void off_row(Text t) {
     static const char *const text[] = {"Off", "Off (no RECIPES.TXT)", "Off (list line ", "Off (no cube file)", "Off (cube line ",
@@ -113,8 +120,12 @@ static void label(uint32_t i, Text t) {
         else if (i == s.failed && i != s.active) t[0] = '!';     /* the one in use keeps its mark */
         copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
     }
-    else if (i == n + 1u) add(t, 2u, n ? "Reload list" : "Load list");
-    else if (i == n + 2u) count_row(t);
+    else if (i == live_row()) {
+        static const char *const why[] = {"off", "busy", "no memory", "not here", "too slow", "failed"};
+        add(t, add(t, 2u, "Live view: "), s.live ? "on" : why[s.view]);
+    }
+    else if (i == load_row()) add(t, 2u, n ? "Reload list" : "Load list");
+    else if (i == n + 3u) count_row(t);
     else last_row(t);
 }
 
@@ -165,11 +176,24 @@ static void give_up(enum Note note, uint32_t number) {
     next();
 }
 
+static void turn_live(void) {
+    s.live = !s.live;
+    s.view = VIEW_FINE;
+    s.built = 0;
+}
+
 static void choose(uint32_t row) {
     const uint32_t n = s.recipes.count;
     s.reopened = 0;
     if (row >= rows()) { next(); return; }      /* the list got shorter meanwhile */
-    if (row > n + 1u) s.job = STATUS;
+    if (row == live_row()) {
+        turn_live();
+        s.tries = 0;
+        if (s.active && s.service) s.phase = LIVE;
+        else next();
+        return;
+    }
+    if (row > load_row()) s.job = STATUS;
     else {
         s.note = FINE;
         s.failed = 0;
@@ -308,6 +332,10 @@ static FxResult submit(const FxServiceModule *api) {
         const ColorLutCommit c = {s.crc, 0u};
         return bind(api, s.service, COLOR_LUT_COMMIT, &c, sizeof(c));
     }
+    case LIVE: {
+        const ColorLutLive v = {s.live, 0u};
+        return bind(api, s.service, COLOR_LUT_LIVE, &v, sizeof(v));
+    }
     case QUERY:
         return bind(api, s.service, COLOR_LUT_QUERY, 0, 0u);
     case SERVICE_DONE:
@@ -325,6 +353,14 @@ static void error(uint32_t result) {
         s.active = 0;
         if (s.job == RECIPE && !s.reopened) { s.reopened = 1u; s.phase = SERVICE_DONE; return; }
         note = SWITCHED_OFF;
+    }
+    else if (s.phase == LIVE) {     /* only the preview: the recipe is in use for photos */
+        s.live = 0;
+        s.view = result == FX_BUSY ? VIEW_BUSY : result == FX_BUDGET ? VIEW_MEMORY :
+                 result == FX_ARGUMENT || result == FX_STATE ? VIEW_MISSING : VIEW_FAILED;
+        s.job = IDLE;
+        next();
+        return;
     }
     else if (result == FX_INTERRUPTED && s.phase == SERVICE) note = SWITCHED_OFF;
     else if (result == FX_BUSY) note = BUSY;
@@ -374,7 +410,8 @@ static int look(const FxServiceReply *reply) {
     s.looking = 0;
     s.looked = s.now;
     if (s.want == s.chosen) s.want = NONE;
-    else if (s.want <= s.recipes.count + 1u) {              /* status can wait */
+    else if (s.want == live_row()) { s.want = NONE; turn_live(); }      /* takes effect after COMMIT */
+    else if (s.want <= load_row()) {              /* status can wait */
         s.job = IDLE;
         s.file = 0;
         next();
@@ -466,7 +503,10 @@ static int consume(const FxServiceReply *reply) {
         break;
     case CLOSE:
         s.file = 0;
-        if (s.job == TEXT) s.job = IDLE;
+        if (s.job == TEXT) {
+            s.job = IDLE;
+            if (s.recipes.live_view) { s.live = s.recipes.live_view == 2u; s.view = VIEW_FINE; }
+        }
         next();
         break;
     case FILES_DONE:
@@ -489,10 +529,27 @@ static int consume(const FxServiceReply *reply) {
         if (s.phase == COMMIT) {
             if (s.status.active_crc32 != s.crc || s.status.active_grid != s.bake.grid) return 0;
             s.active = s.chosen;
+            s.built = 0;
+        }
+        if (s.live && s.active) { s.phase = LIVE; break; }
+        s.job = IDLE;
+        next();
+        break;
+    case LIVE: {
+        ColorLutLiveStatus v;
+        if (reply->bytes != sizeof(v)) return 0;
+        copy(&v, reply->data, sizeof(v));
+        if (s.live && !v.on) {
+            /* one part after the other. No progress: the camera has switched it off, take that as the answer */
+            if (v.built < v.total && v.built > s.built) { s.built = v.built; break; }
+            s.live = 0;
+            s.view = v.skip == COLOR_LUT_SKIP_SLOW ? VIEW_SLOW : VIEW_FAILED;
+            break;      /* gives the memory back */
         }
         s.job = IDLE;
         next();
         break;
+    }
     case SERVICE_DONE:
         s.service = 0;
         next();

@@ -115,13 +115,17 @@ static int line(Recipes *r) {
     s = trim(s);
     value = trim(value);
     if (r->count) return setting(&r->item[r->count - 1u], s, value);
+    if (same(s, "live_view")) {
+        r->live_view = same(value, "on") ? 2u : 1u;
+        return r->live_view == 2u || same(value, "off");
+    }
     if (!same(s, "chroma")) return 0;
     r->swap_chroma = same(value, "crcb") ? 1u : 0u;
     return r->swap_chroma || same(value, "cbcr");
 }
 
 void recipes_begin(Recipes *r) {
-    r->count = r->swap_chroma = r->line_no = r->line_len = r->wrong = 0;
+    r->count = r->swap_chroma = r->live_view = r->line_no = r->line_len = r->wrong = 0;
 }
 
 int recipes_feed(Recipes *r, const void *data, size_t size) {

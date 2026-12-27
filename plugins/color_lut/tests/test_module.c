@@ -48,6 +48,8 @@ static void put_cube(const char *name, int n, double gain) {
 static uint8_t table[33 * 33 * 33 * 6], in_use[sizeof(table)];
 static uint32_t staged, want_bytes, use_bytes, use_crc, lut_bound, menu_bound, commits, swap;
 static ColorLutStatus cam;
+static ColorLutLiveStatus view;     /* live view */
+static uint32_t view_asks, view_gone;
 
 /* ---- menu ---- */
 static char shown[FX_Z63_MENU2_LIST_MAX][64];
@@ -62,7 +64,7 @@ static int refused(uint32_t op) {
     --fail_times;
     return 1;
 }
-enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT };
+enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE };
 
 static uint32_t answer(FxServiceReply *a) {
     const uint32_t op = (uint32_t)Q.arg[0];
@@ -85,7 +87,7 @@ static uint32_t answer(FxServiceReply *a) {
     if (op == FX_BIND_CLOSE) {
         if (Q.arg[1] == LUT_TOKEN) {
             assert(lut_bound);
-            lut_bound = use_bytes = staged = want_bytes = cam.active_grid = 0;
+            lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
             return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
         }
         if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
@@ -188,6 +190,23 @@ static uint32_t answer(FxServiceReply *a) {
         cam.active_grid = cam.kinds;
         cam.active_crc32 = c.crc32;
         ++commits;
+        view.on = view.built = 0;
+    } else if (Q.arg[2] == COLOR_LUT_LIVE) {
+        ColorLutLive c;
+        assert(Q.bytes == sizeof(c));
+        memcpy(&c, Q.data, sizeof(c));
+        assert(c.on <= 1 && !c.reserved && use_bytes);
+        if (refused(OP_LIVE)) return fail_result;
+        ++view_asks;
+        view.total = 4129;
+        if (!c.on) view.on = view.built = view_gone = view.skip = 0;
+        else {
+            view.built = view.built + 256 < view.total ? view.built + 256 : view.total;
+            view.on = view.built == view.total && !view_gone;
+        }
+        memcpy(a->data, &view, sizeof(view));
+        a->bytes = sizeof(view);
+        return FX_OK;
     } else {
         assert(Q.arg[2] == COLOR_LUT_QUERY && !Q.bytes);
         if (refused(OP_QUERY)) return fail_result;
@@ -225,6 +244,8 @@ static void start(void) {
     memset(&s, 0, sizeof(s));
     memset(&ex, 0, sizeof(ex));
     memset(&cam, 0, sizeof(cam));
+    memset(&view, 0, sizeof(view));
+    view_asks = view_gone = 0;
     cam.cache_bytes = 1u << 20;
     lut_bound = menu_bound = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
@@ -255,7 +276,7 @@ int main(void) {
     static LutRaw one, two;
     static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n"
                                "[Tones]\nshadow=-3\n[Gone]\nbase=GONE.CUBE\n[Broken]\nstyle=BAD.CUBE\n[Swapped]\nbase=TWO.CUBE\nstyle=ONE.CUBE\nstyle_strength=50\n";
-    enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, RELOAD, COUNTS };
+    enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, LIVE_, RELOAD, COUNTS };
     start();
     pick(1);
     expect(0, "* Off (no RECIPES.TXT)");
@@ -268,7 +289,8 @@ int main(void) {
     put_cube("TWO.CUBE", 33, 0.5);
     put_file("BAD.CUBE", "LUT_3D_SIZE 2\n0 0 0\nx\n");
     pick(1);
-    assert(shown_rows == 10 && !lut_bound && !commits);
+    assert(shown_rows == 11 && !lut_bound && !commits);
+    expect(LIVE_, "  Live view: off");
     expect(0, "* Off");
     expect(BOTH, "  Both");
     expect(RELOAD, "  Reload list");
@@ -298,7 +320,69 @@ int main(void) {
     assert(opens == 1);
     check_table(0, 0, -3);
     pick(ONE_);
-    assert(opens == 1 && commits == 5);
+    assert(opens == 1 && commits == 5 && !view_asks);
+
+    /* Live view: asked for on its own, and again after each recipe. */
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: on");
+    expect(ONE_, "* One");
+    assert(view.on && view_asks == 17 && selected == ONE_ && commits == 5);
+    pick(TONES);
+    assert(view.on && view_asks == 34);
+    pick(COUNTS);
+    assert(view.on && view_asks == 35);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: off");
+    assert(!view.on && view_asks == 36 && lut_bound);
+    pick(ONE_);
+    assert(!view.on && view_asks == 36);
+    /* without a recipe it is only remembered */
+    pick(0);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: on");
+    expect(0, "* Off");
+    assert(view_asks == 36 && !lut_bound);
+    pick(ONE_);
+    assert(view.on && view_asks == 53);
+    /* What goes wrong there does not touch the recipe, and the next choice tries again. */
+    static const struct { uint32_t result; const char *text; } blind[] = {
+        {FX_BUDGET, "  Live view: no memory"}, {FX_STATE, "  Live view: not here"}, {FX_ARGUMENT, "  Live view: not here"},
+        {FX_BUSY, "  Live view: busy"}, {FX_BOUNDS, "  Live view: failed"}};
+    for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) {
+        pick(TONES);
+        fail(OP_LIVE, blind[i].result, TRIES + 1);
+        pick(ONE_);
+        expect(LIVE_, blind[i].text);
+        expect(0, "  Off");
+        expect(ONE_, "* One");
+        check_table(&one, 0, 0);
+        fail(0, 0, 0);
+        pick(LIVE_);
+        expect(LIVE_, "  Live view: on");
+        assert(view.on);
+    }
+    fail(OP_LIVE, FX_BUSY, 60);
+    pick(TONES);
+    expect(LIVE_, "  Live view: on");
+    assert(view.on && !fail_times);
+    fail(OP_LIVE, FX_STALE, 1);                 /* the main switch in between: all of it again */
+    pick(ONE_);
+    expect(ONE_, "* One");
+    assert(view.on);
+    /* the camera had no time for it */
+    view_gone = 1;
+    view.on = 0;
+    view.skip = COLOR_LUT_SKIP_SLOW;
+    pick(COUNTS);
+    expect(LIVE_, "  Live view: too slow");
+    expect(ONE_, "* One");
+    assert(!view.on && !view.built);
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: on");
+    pick(LIVE_);
+    expect(LIVE_, "  Live view: off");
+    opens = 0;
+    commits = 5;
 
     /* a recipe that fails leaves the one in use alone */
     pick(GONE);
@@ -454,7 +538,7 @@ int main(void) {
     cam.cache_bytes = 1u << 20;
 
     /* a choice while a recipe is loading: at each place of it */
-    for (int what = 0; what < 5; ++what) for (unsigned at = 8; at < 1200; at += 97) {
+    for (int what = 0; what < 6; ++what) for (unsigned at = 8; at < 1200; at += 97) {
         pick(TONES);
         s.cube[0].grid = s.cube[1].grid = 0;
         const uint32_t had = commits;
@@ -462,7 +546,7 @@ int main(void) {
         press(BOTH);
         for (unsigned i = 0; i < at; ++i) assert(!step());
         const int before_end = commits == had;
-        static const uint32_t rows_[] = {0, ONE_, BOTH, COUNTS, RELOAD};
+        static const uint32_t rows_[] = {0, ONE_, BOTH, COUNTS, RELOAD, LIVE_};
         press(rows_[what]);
         const unsigned from = steps;
         if (!what) {
@@ -473,8 +557,10 @@ int main(void) {
         assert(!run() && !files_bound && open_file < 0);
         if (what == 0 || what == 4) { expect(0, "* Off"); expect(BOTH, "  Both"); assert(!lut_bound && !selected); }
         if (what == 1) { expect(ONE_, "* One"); expect(BOTH, "  Both"); check_table(&one, 0, 0); assert(selected == ONE_); }
-        if (what == 2 || what == 3) { expect(BOTH, "* Both"); check_table(&one, &two, 0); assert(selected == BOTH); }
-        if (what == 3) assert(commits == had + 1 && opens == 2);
+        if (what == 2 || what == 3 || what == 5) { expect(BOTH, "* Both"); check_table(&one, &two, 0); assert(selected == BOTH); }
+        if (what == 3 || what == 5) assert(commits == had + 1 && opens == 2);
+        if (what == 5) { expect(LIVE_, "  Live view: on"); assert(view.on); pick(LIVE_); }
+        expect(LIVE_, "  Live view: off");
         if (what == 2) assert(opens == 2);
     }
 
@@ -488,7 +574,7 @@ int main(void) {
         press(ONE_);
         assert(!run() && commits == had && !lut_bound && !selected);
         expect(0, broken ? "* Off (list line 1)" : "* Off");
-        assert(shown_rows == (broken ? 2 : 10));
+        assert(shown_rows == (broken ? 2 : 11));
     }
     put_file("RECIPES.TXT", list);
     pick(1);
@@ -511,17 +597,19 @@ int main(void) {
     pick(ONE_);
 
     /* a new list: back to the camera's colours, files are read again */
-    put_file("RECIPES.TXT", "chroma=crcb\n[New]\nbase=ONE.CUBE\n");
+    put_file("RECIPES.TXT", "chroma=crcb\nlive_view=on\n[New]\nbase=ONE.CUBE\n");
     put_cube("ONE.CUBE", 9, 0.4);
     pick(RELOAD);
-    assert(shown_rows == 5 && !lut_bound && !use_bytes);
+    assert(shown_rows == 6 && !lut_bound && !use_bytes);
     pick(1);
-    assert(use_bytes == 9 * 9 * 9 * 6 && swap == COLOR_LUT_SWAP_CHROMA);
+    assert(use_bytes == 9 * 9 * 9 * 6 && swap == COLOR_LUT_SWAP_CHROMA && view.on);
+    expect(2, "  Live view: on");
     char many[1200] = "";
     for (int i = 0; i < RECIPE_MAX; ++i) snprintf(many + strlen(many), 40, "[R%d]\nshadow=1\n", i);
     put_file("RECIPES.TXT", many);
-    pick(2);
-    assert(shown_rows == RECIPE_MAX + 4);
+    pick(3);
+    assert(shown_rows == RECIPE_MAX + 5);
+    expect(RECIPE_MAX + 1, "  Live view: on");
     expect(RECIPE_MAX, "  R31");
     pick(RECIPE_MAX);
     expect(RECIPE_MAX, "* R31");

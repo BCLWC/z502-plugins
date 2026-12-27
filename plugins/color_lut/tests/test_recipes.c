@@ -51,6 +51,10 @@ int main(void) {
     refuse("[a]\nbase=x.cube\nbase_strength=0\n", 3);
     refuse("[a]\nshadow=1\nstyle_strength=50\n", 3);    /* strength of no file */
     refuse("shadow=1\n[a]\n", 1);
+    assert(parse("live_view = on\n[a]\nshadow=1", 9) && r.live_view == 2u);
+    assert(parse("live_view=off\n[a]\nshadow=1", 9) && r.live_view == 1u && parse("[a]\nshadow=1", 9) && !r.live_view);
+    refuse("live_view=yes\n", 1);
+    refuse("[a]\nlive_view=on\n", 2);
     refuse("chroma=yes\n", 1);
     refuse("[a\nshadow=1", 1);
     refuse("[]\nshadow=1", 1);
