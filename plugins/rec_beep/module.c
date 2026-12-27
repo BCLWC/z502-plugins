@@ -84,8 +84,10 @@ static struct {
     uint32_t want_mode, want_tone, want_volume;
     uint32_t want_preview, preview_kind, next_preview_kind;
     uint32_t failed, temp_close;
-    uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed, restoring;
-    uint32_t wav_file, wav_slot, wav_loading;
+    uint64_t cfg_file;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring;
+    uint64_t wav_file;
+    uint32_t wav_slot, wav_loading;
     RbWav wav;
     uint8_t pcm[RB_MAX_PCM];
 } st = {
@@ -561,8 +563,8 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
         return 1;
     }
     if (st.phase == PH_CFG_RD_OPEN) {
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            st.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            st.cfg_file = reply->value[0];
             st.phase = PH_CFG_RD_READ;
         } else {
             st.phase = PH_UPDATE;
@@ -594,8 +596,8 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
         return 1;
     }
     if (st.phase == PH_CFG_WR_OPEN) {
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            st.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            st.cfg_file = reply->value[0];
             st.phase = PH_CFG_WRITE;
         } else {
             if (++st.cfg_tries >= 3u) { st.cfg_dirty = 0u; st.cfg_tries = 0u; }
@@ -621,8 +623,8 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
         return 1;
     }
     if (st.phase == PH_WAV_OPEN) {
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            st.wav_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            st.wav_file = reply->value[0];
             st.phase = PH_WAV_READ;
         } else {
             st.phase = PH_WAV_CLEAR;

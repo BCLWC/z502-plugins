@@ -9,7 +9,9 @@ extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
 static FxServiceModule api;
 enum { MENU_TOKEN = 51, ROW = 7, SILENT_ROW = 8, FILE_TOKEN = 61, CFG_TOKEN = 77,
-       SERVICE_TOKEN = 89, FD = 3, CFG_FD = 5 };
+       SERVICE_TOKEN = 89, FD = 3 };
+/* Core file tokens include a nonzero slot generation. */
+#define CFG_FD UINT64_C(0x100000005)
 #define MENU_OP(op) ((FX_Z63_MENU2_VERSION << 8) | FX_Z63_MENU2_##op)
 #define Q ex.request
 #define WAV_CHUNK 768u

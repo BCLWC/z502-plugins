@@ -11,7 +11,9 @@
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
 static FxServiceModule api;
-enum { MENU_TOKEN = 51, ROW = 7, SERVICE_TOKEN = 89, CFG_TOKEN = 77, CFG_FD = 5 };
+enum { MENU_TOKEN = 51, ROW = 7, SERVICE_TOKEN = 89, CFG_TOKEN = 77 };
+/* Core file tokens include a nonzero slot generation. */
+#define CFG_FD UINT64_C(0x100000005)
 static uint8_t cfg_data[Z502_CFG_BYTES];
 static uint32_t cfg_len, cfg_writes;
 static int cfg_no_bind;

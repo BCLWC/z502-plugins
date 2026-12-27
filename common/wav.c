@@ -84,7 +84,8 @@ static struct {
     enum Phase phase;
     uint64_t menu, file, service, cfg;
     uint32_t owner, generation, row, silent_row, want, load_target, retries, stopping, failed, truncated;
-    uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed, restoring, restore_silent, have_restore;
+    uint64_t cfg_file;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring, restore_silent, have_restore;
     uint32_t restore_v[3];
     uint32_t active, file_count, volume, volume_candidate, volume_failed;
     uint32_t silent_sound, silent_candidate, silent_failed, open_for_silent, close_for_silent;
@@ -740,8 +741,8 @@ static int consume(const FxServiceReply *reply) {
         }
         return 1;
     case PH_CFG_RD_OPEN:
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            state.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_file = reply->value[0];
             state.phase = PH_CFG_RD_READ;
         } else {
             state.phase = PH_UPDATE; /* absent or unreadable: start Off */
@@ -773,8 +774,8 @@ static int consume(const FxServiceReply *reply) {
         }
         return 1;
     case PH_CFG_WR_OPEN:
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            state.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_file = reply->value[0];
             state.phase = PH_CFG_WRITE;
         } else {
             if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }

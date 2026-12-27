@@ -16,7 +16,8 @@ static struct {
     enum Phase phase;
     uint64_t menu, service, sampled, cfg;
     uint32_t owner, generation, row, want, retries, stopping, failed;
-    uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed;
+    uint64_t cfg_file;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed;
     Label label;
 } state;
 
@@ -183,8 +184,8 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         return 1;
     }
     if (state.phase == CFG_RD_OPEN) {
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            state.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_file = reply->value[0];
             state.phase = CFG_RD_READ;
         } else {
             state.want = 0u;
@@ -208,8 +209,8 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         return 1;
     }
     if (state.phase == CFG_WR_OPEN) {
-        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
-            state.cfg_file = (uint32_t)reply->value[0];
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_file = reply->value[0];
             state.phase = CFG_WRITE;
         } else {
             if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }

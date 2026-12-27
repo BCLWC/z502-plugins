@@ -13,7 +13,8 @@
  * A missing, short, torn, foreign or out-of-range record means "no saved
  * choice" and plugins start at their default (Off). Writes use OPEN with
  * FX_FILE_WRITE_TRUNCATE, one exact-length write and CLOSE; all three replies
- * must succeed before the choice counts as saved. */
+ * must succeed before the choice counts as saved. Preserve the entire uint64_t
+ * handle from OPEN through CLOSE. Its high word is the Core slot generation. */
 #ifndef Z502_CFG_H
 #define Z502_CFG_H
 #include "fenestra_sdk.h"

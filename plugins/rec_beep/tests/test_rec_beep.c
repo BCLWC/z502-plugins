@@ -55,7 +55,7 @@ static void serve_cfg(uint32_t cmd) {
         assert(req->bytes == sizeof(Z502CfgWrite));
         Z502CfgWrite w;
         memcpy(&w, req->data, sizeof(w));
-        assert(open_kind == 1 && w.req.handle == 5u && w.req.bytes == Z502_CFG_BYTES);
+        assert(open_kind == 1 && w.req.handle == UINT64_C(0x200000005) && w.req.bytes == Z502_CFG_BYTES);
         memcpy(cfg_data, w.record, Z502_CFG_BYTES);
         cfg_len = Z502_CFG_BYTES;
         ++cfg_writes;
@@ -70,15 +70,15 @@ static void serve_cfg(uint32_t cmd) {
         if (!strcmp(f.name, "RECBEEP.CFG")) {
             if (f.mode == FX_FILE_READ_ONLY) {
                 if (!cfg_len) rep.result = FX_EMPTY;
-                else { open_kind = 1; rep.value[0] = 5u; }
+                else { open_kind = 1; rep.value[0] = UINT64_C(0x200000005); }
             } else {
                 assert(f.mode == FX_FILE_WRITE_TRUNCATE);
-                open_kind = 1; cfg_len = 0u; rep.value[0] = 5u;
+                open_kind = 1; cfg_len = 0u; rep.value[0] = UINT64_C(0x200000005);
             }
         } else if (!strcmp(f.name, "RECSTART.WAV")) {
             assert(f.mode == FX_FILE_READ_ONLY);
             if (!wav_start_len) rep.result = FX_EMPTY;
-            else { open_kind = 2; wav_read_pos = 0u; rep.value[0] = 6u; }
+            else { open_kind = 2; wav_read_pos = 0u; rep.value[0] = UINT64_C(0x200000006); }
         } else if (!strcmp(f.name, "RECSTOP.WAV")) {
             assert(f.mode == FX_FILE_READ_ONLY);
             rep.result = FX_EMPTY; /* simulate missing RECSTOP.WAV -> fallback */
@@ -87,11 +87,11 @@ static void serve_cfg(uint32_t cmd) {
         }
     } else if (cmd == (uint32_t)FX_FILE_READ) {
         if (open_kind == 1) {
-            assert(f.handle == 5u && f.bytes == Z502_CFG_BYTES);
+            assert(f.handle == UINT64_C(0x200000005) && f.bytes == Z502_CFG_BYTES);
             memcpy(rep.data, cfg_data, cfg_len);
             rep.bytes = cfg_len;
         } else if (open_kind == 2) {
-            assert(f.handle == 6u && f.bytes <= RB_WAV_CHUNK);
+            assert(f.handle == UINT64_C(0x200000006) && f.bytes <= RB_WAV_CHUNK);
             uint32_t avail = wav_start_len - wav_read_pos;
             uint32_t take = f.bytes < avail ? f.bytes : avail;
             if (take) memcpy(rep.data, wav_start_file + wav_read_pos, take);
@@ -102,6 +102,7 @@ static void serve_cfg(uint32_t cmd) {
         }
     } else {
         assert(cmd == (uint32_t)FX_FILE_CLOSE && open_kind != 0);
+        assert(f.handle == (open_kind == 1 ? UINT64_C(0x200000005) : UINT64_C(0x200000006)));
         open_kind = 0;
         ++cfg_closes;
     }

@@ -16,7 +16,8 @@ static FxSdkClient client;
 static enum Phase phase;
 static uint64_t menu, scene, cfg;
 static uint32_t row, owner, generation, stopping, retries, painted, want_on;
-static uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed;
+static uint64_t cfg_file;
+static uint32_t cfg_dirty, cfg_tries, cfg_failed;
 static volatile FxSceneView view; /* Last complete reply for debugger inspection. */
 static FxSceneCommand boxes[8];
 
@@ -87,8 +88,8 @@ static int consume(const FxServiceReply *r)
         return 1;
     }
     if (phase == CFG_RD_OPEN) {
-        if (r->result == FX_OK && r->value[0] && r->value[0] <= UINT32_MAX) {
-            cfg_file = (uint32_t)r->value[0];
+        if (r->result == FX_OK && r->value[0]) {
+            cfg_file = r->value[0];
             phase = CFG_RD_READ;
         } else {
             want_on = 0;
@@ -112,8 +113,8 @@ static int consume(const FxServiceReply *r)
         return 1;
     }
     if (phase == CFG_WR_OPEN) {
-        if (r->result == FX_OK && r->value[0] && r->value[0] <= UINT32_MAX) {
-            cfg_file = (uint32_t)r->value[0];
+        if (r->result == FX_OK && r->value[0]) {
+            cfg_file = r->value[0];
             phase = CFG_WRITE;
         } else {
             if (++cfg_tries >= 3u) { cfg_dirty = 0; cfg_tries = 0; }

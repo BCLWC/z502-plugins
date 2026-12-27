@@ -6,7 +6,9 @@ static FxServiceExchange ex;
 static FxServiceModule api;
 #define REQ ex.request
 #define MENU_OP(name) ((FX_Z63_MENU2_VERSION << 8) | FX_Z63_MENU2_##name)
-enum { MENU_TOK = 51u, ROW_ID = 7u, SCENE_TOK = 89u, CFG_TOK = 77u, CFG_FD = 5u };
+enum { MENU_TOK = 51u, ROW_ID = 7u, SCENE_TOK = 89u, CFG_TOK = 77u };
+/* Core file tokens include a nonzero slot generation. */
+#define CFG_FD UINT64_C(0x100000005)
 static uint8_t cfg_data[Z502_CFG_BYTES];
 static uint32_t cfg_len, cfg_writes, cfg_closes;
 
@@ -98,8 +100,12 @@ static void boot(const uint8_t *saved, uint32_t saved_len)
     }
     step(FX_OK, CFG_FD, 0, 0);
     expect_call(CFG_TOK, FX_FILE_READ);
+    memcpy(&f, REQ.data, sizeof(f));
+    assert(f.handle == CFG_FD && f.bytes == Z502_CFG_BYTES);
     step(FX_OK, 0, saved, saved_len);
     expect_call(CFG_TOK, FX_FILE_CLOSE);
+    memcpy(&f, REQ.data, sizeof(f));
+    assert(f.handle == CFG_FD);
     ++cfg_closes;
     step(FX_OK, 0, 0, 0);
     /* A saved On opens the scene before the menu is painted; no user click. */
