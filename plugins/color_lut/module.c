@@ -82,6 +82,7 @@ static void last_row(Text t) {
     static const char *const why[] = {"", "unreadable ", "format ", "size ", "memory ", "locked "};
     uint32_t at = 2u;
     if (!s.status_known) { add(t, at, "Last photo"); return; }
+    if (!s.status.skip && !s.status.last_size) { add(t, at, "No photo yet"); return; }
     at = add(t, at, s.status.skip <= COLOR_LUT_SKIP_LOCKED ? why[s.status.skip] : "? ");
     if (s.status.skip == COLOR_LUT_SKIP_FORMAT) {
         at = add(t, add_number(t, at, s.status.last_format & 0xffffu), "/");
@@ -133,7 +134,9 @@ static const char *missing(void) {
 
 static void next(void) {
     s.tries = 0;
-    if (s.job == TEXT || (s.job == RECIPE && missing())) s.phase = s.files ? OPEN : FILES;
+    /* a new list starts with the camera's own colours */
+    if (s.job == TEXT && s.service) s.phase = SERVICE_DONE;
+    else if (s.job == TEXT || (s.job == RECIPE && missing())) s.phase = s.files ? OPEN : FILES;
     else if (s.files) s.phase = FILES_DONE;
     else if (s.job == RECIPE) s.phase = s.service ? BEGIN : SERVICE;
     else if (s.job == STATUS) s.phase = s.service ? QUERY : SERVICE;

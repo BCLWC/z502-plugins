@@ -135,7 +135,7 @@ static uint32_t answer(FxServiceReply *a) {
         assert(files_bound && Q.bytes == sizeof(f));
         memcpy(&f, Q.data, sizeof(f));
         if (Q.arg[2] == FX_FILE_OPEN) {
-            assert(open_file < 0 && f.mode == FX_FILE_READ_ONLY && memchr(f.name, 0, sizeof(f.name)));
+            assert(open_file < 0 && (strcmp(f.name, "LUTS\\RECIPES.TXT") || !lut_bound) && f.mode == FX_FILE_READ_ONLY && memchr(f.name, 0, sizeof(f.name)));
             ++opens;
             if (refused(OP_OPEN)) return fail_result;
             for (unsigned i = 0; i < files_on_card; ++i) if (!strcmp(card[i].name, f.name)) open_file = (int)i;
@@ -281,6 +281,7 @@ int main(void) {
     expect(0, "  Off");
     expect(ONE_, "* One");
     assert(selected == ONE_);
+    expect(COUNTS + 1, "  No photo yet");
     check_table(&one, 0, 0);
     /* the file that is already there is not read again, whatever its place in the recipe */
     opens = 0;
