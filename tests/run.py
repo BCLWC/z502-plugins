@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build
+import new_plugin
 
 SDK = Path(os.environ.get("FENESTRA_SDK", ROOT / "sdk")).resolve()
 CASES = ("cycle", "busy", "unavailable", "bad_data", "invalid_event", "stale",
@@ -51,6 +52,33 @@ class StandaloneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "port_grid.h"):
                 build.check_sdk(path)
 
+    def test_fat83_id_and_custom_menu_metadata(self):
+        self.assertEqual(build.validate_package_id("lut"), "lut")
+        self.assertEqual(build.validate_package_id("lut_v1"), "lut_v1")
+        for bad in ("", "toolongid", "BadCase", "a-b", "a.b"):
+            with self.assertRaises(ValueError):
+                build.validate_package_id(bad)
+        custom = {"id": "lut", "service": "camera.color.lut", "menu": "custom",
+                  "extra_services": ["z63.file"]}
+        self.assertIsNone(build.entry_source(custom))
+        self.assertEqual(build.required_services(custom),
+                         ["z63.menu", "camera.color.lut", "z63.file"])
+
+    def test_new_plugin_scaffold_generates_valid_descriptor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out_dir = Path(temp) / "plugins"
+            created = new_plugin.scaffold(
+                out_dir, name="color_lut", pkg_id="colorlut",
+                service="camera.color.lut", menu="list", category="photo",
+                with_file_io=True,
+            )
+            desc = json.loads((created / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(desc["id"], "colorlut")
+            self.assertEqual(desc["service"], "camera.color.lut")
+            self.assertEqual(desc["menu"], "list")
+            self.assertEqual(desc["extra_services"], ["z63.file"])
+            self.assertTrue((created / "module.c").is_file())
+
 
 def make_test(directory, case):
     def run_case(self):
@@ -67,14 +95,20 @@ class PluginTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.binaries = {}
+        host_cc = build.resolve_host_cc()
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")}
         for directory in directories:
             descriptor = json.loads((directory / "plugin.json").read_bytes())
+            if descriptor.get("menu") == "custom":
+                continue
             exe = Path(temp.name) / directory.name
-            subprocess.run([os.environ.get("CC", "clang"), "-std=c11", "-O2", "-Wall",
+            srcs = [str(s) for s in build.plugin_sources(directory, descriptor)]
+            subprocess.run([host_cc, "-std=c11", "-O2", "-Wall",
                             "-Wextra", "-Werror", "-Wconversion", "-Wshadow",
                             "-I", str(SDK / "include"), str(ROOT / "tests/exchange.c"),
-                            str(build.entry_source(descriptor)), str(directory / "module.c"),
-                            "-o", str(exe)], check=True)
+                            *srcs, str(directory / "module.c"),
+                            "-o", str(exe)], env=clean_env, check=True)
             cls.binaries[directory.name] = exe
 
 

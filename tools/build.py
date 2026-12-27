@@ -4,14 +4,42 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
+FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
             "include/port_highlight_metering.h", "include/port_module_memory.h", "include/port_power_status.h"}
+
+
+def resolve_host_cc():
+    """Return a native host C compiler without letting cross-LLVM shadow Apple CLT."""
+    for var in ("FENESTRA_HOST_CC", "CC"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            p = Path(val)
+            if p.is_file():
+                return str(p.resolve())
+            hit = shutil.which(val)
+            if hit:
+                return hit
+    if sys.platform == "darwin" and Path("/usr/bin/clang").is_file():
+        return "/usr/bin/clang"
+    return shutil.which("clang") or shutil.which("cc") or shutil.which("gcc") or "clang"
+
+
+def validate_package_id(name):
+    """Enforce FAT 8.3 short stem (<= 8 ASCII chars) to prevent SFN ~1 aliases."""
+    if not FAT83_ID.fullmatch(name):
+        raise ValueError(
+            f"invalid plugin id {name!r}: must be 1..8 lowercase [a-z0-9_] chars (FAT 8.3 safe)"
+        )
+    return name
 
 
 def check_sdk(sdk):
@@ -36,19 +64,51 @@ def check_sdk(sdk):
 
 
 def entry_source(spec):
-    return ROOT / "common" / ("list.c" if spec.get("menu") == "list" else "plugin.c")
+    menu = spec.get("menu", "toggle")
+    if menu == "custom":
+        return None
+    if menu == "list":
+        return ROOT / "common" / "list.c"
+    if menu in ("toggle", None, ""):
+        return ROOT / "common" / "plugin.c"
+    raise ValueError(f"unsupported menu kind {menu!r} (expected toggle, list, or custom)")
+
+
+def plugin_sources(plugin, spec):
+    """Return additional owned C/asm source files declared by plugin.json."""
+    out = []
+    entry = entry_source(spec)
+    if entry is not None:
+        out.append(entry)
+    for rel in spec.get("sources", []):
+        cand = (plugin / rel).resolve()
+        if not cand.is_relative_to(plugin.resolve()) or not cand.is_file():
+            raise ValueError(f"invalid extra source {rel!r} in {plugin.name}/plugin.json")
+        out.append(cand)
+    return out
+
+
+def required_services(spec):
+    services = ["z63.menu", spec["service"]]
+    for extra in spec.get("extra_services", []):
+        if extra and extra not in services:
+            services.append(extra)
+    return services
 
 
 def build(sdk, plugin):
     spec = json.loads((plugin / "plugin.json").read_bytes())
-    name = spec.get("id", plugin.name)  # Allow a FAT 8.3 stem for longer feature names.
+    name = validate_package_id(spec.get("id", plugin.name))
     out = ROOT / "build" / plugin.name
-    cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c"),
-           "--source", str(entry_source(spec)), "--portable", "--id", name,
-           "--required", hex(CAPABILITIES), "--period-ms", "125",
-           "--version", spec["version"], "--feature-id", spec["feature"],
-           "--requires", "service:z63.menu", "--requires", "service:" + spec["service"],
-           "--output-dir", str(out), "--overwrite"]
+    cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c")]
+    for src in plugin_sources(plugin, spec):
+        cmd.extend(["--source", str(src)])
+    cmd.extend(["--portable", "--id", name,
+                "--required", hex(CAPABILITIES), "--period-ms", "125",
+                "--version", spec["version"], "--feature-id", spec["feature"]])
+    for svc in required_services(spec):
+        cmd.extend(["--requires", "service:" + svc])
+    cmd.extend(["--output-dir", str(out), "--overwrite"])
     env = {k: v for k, v in os.environ.items()
            if k not in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PYTHONPATH")}
     subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
