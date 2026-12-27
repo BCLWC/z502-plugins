@@ -340,6 +340,14 @@ int main(void) {
         expect(ONE_, "! One");
         expect(BOTH, "* Both");
         check_table(&one, &two, 0);
+        /* the same for the one in use, chosen again: it is still in use and is shown so */
+        fail(wrong[i].op, wrong[i].result, TRIES + 1);
+        s.cube[0].grid = s.cube[1].grid = 0;
+        pick(BOTH);
+        expect(0, wrong[i].text);
+        expect(ONE_, "  One");
+        expect(BOTH, "* Both");
+        check_table(&one, &two, 0);
         fail(0, 0, 0);
     }
     /* busy for a while is not an error, and nothing is sent twice */

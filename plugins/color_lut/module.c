@@ -110,7 +110,7 @@ static void label(uint32_t i, Text t) {
     if (!i) off_row(t);
     else if (i <= n) {
         if (i == busy) t[0] = '~';
-        else if (i == s.failed) t[0] = '!';
+        else if (i == s.failed && i != s.active) t[0] = '!';     /* the one in use keeps its mark */
         copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
     }
     else if (i == n + 1u) add(t, 2u, n ? "Reload list" : "Load list");

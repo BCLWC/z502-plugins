@@ -118,6 +118,13 @@ int main(void) {
     assert(small("LUT_3D_SIZE 2\n0 0 zero\n") == LUT_E_SYNTAX && small("hello\n") == LUT_E_SYNTAX);
     assert(small("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n") == LUT_E_SYNTAX && small("") == LUT_E_INCOMPLETE);
     assert(small("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n1 1 1\n") == LUT_E_SYNTAX);
+    /* a line of blanks that is too long: the search for its first word ends with the line, whatever memory held before */
+    static struct { LutParser p; char after[LUT_LINE_MAX]; } old;
+    static char blanks[LUT_LINE_MAX];
+    memset(&old, ' ', sizeof(old));
+    old.after[0] = '#';
+    memset(blanks, ' ', sizeof(blanks));
+    assert(lut_parse_begin(&old.p, &b) == LUT_OK && lut_parse_feed(&old.p, blanks, sizeof(blanks)) == LUT_E_SYNTAX);
 
     /* damaged files */
     srand(1);

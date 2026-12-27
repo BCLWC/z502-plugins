@@ -143,8 +143,8 @@ LutResult lut_parse_feed(LutParser *p, const void *data, size_t size) {
         else if (p->comment) continue;
         else if (p->line_len < LUT_LINE_MAX - 1u) p->line[p->line_len++] = d[i];
         else { /* a long comment or title may be cut, data may not */
-            const char *s = skip(p->line);
             p->line[p->line_len] = 0;
+            const char *s = skip(p->line);
             if (*s == '#' || keyword(&s, "TITLE")) p->comment = 1;
             else p->result = LUT_E_SYNTAX;
         }
