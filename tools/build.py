@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
-            "include/port_grid.h", "include/port_language.h",
+            "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
             "include/port_module_memory.h", "include/port_power_status.h"}
 
 
@@ -35,12 +35,16 @@ def check_sdk(sdk):
     print(f"SDK {inventory['version']} verified ({len(seen)} files)", flush=True)
 
 
+def entry_source(spec):
+    return ROOT / "common" / ("list.c" if spec.get("menu") == "list" else "plugin.c")
+
+
 def build(sdk, plugin):
     spec = json.loads((plugin / "plugin.json").read_bytes())
-    name = plugin.name
-    out = ROOT / "build" / name
+    name = spec.get("id", plugin.name)  # Allow a FAT 8.3 stem for longer feature names.
+    out = ROOT / "build" / plugin.name
     cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c"),
-           "--source", str(ROOT / "common/plugin.c"), "--portable", "--id", name,
+           "--source", str(entry_source(spec)), "--portable", "--id", name,
            "--required", hex(CAPABILITIES), "--period-ms", "125",
            "--version", spec["version"], "--feature-id", spec["feature"],
            "--requires", "service:z63.menu", "--requires", "service:" + spec["service"],
@@ -53,7 +57,8 @@ def build(sdk, plugin):
     data = (out / (name + ".wlm")).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest = json.loads((out / info["manifest"]).read_bytes())
-    if (not info["portable"] or pre["entry_abi"] != 1 or pre["required"] != CAPABILITIES
+    if (manifest["file"] != name + ".wlm" or manifest["package_id"] != name
+            or not info["portable"] or pre["entry_abi"] != 1 or pre["required"] != CAPABILITIES
             or pre["budget_ms"] != 100 or digest != manifest["sha256"]):
         raise ValueError(f"failed preflight for {name}")
     print(f"{name}.wlm  {len(data)} bytes  {digest}", flush=True)

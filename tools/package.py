@@ -13,7 +13,8 @@ def package(sdk, plugin):
     name = plugin.name
     directory = build.ROOT / "build" / name
     spec = json.loads((plugin / "plugin.json").read_bytes())
-    files = {f"{name}.{suffix}": (directory / f"{name}.{suffix}").read_bytes()
+    stem = spec.get("id", name)
+    files = {f"{stem}.{suffix}": (directory / f"{stem}.{suffix}").read_bytes()
              for suffix in ("wlm", "manifest.json")}
     for doc in ("README.md", "LICENSE", "EXCEPTIONS.md", "NOTICE"):
         files[doc] = (build.ROOT / doc).read_bytes()

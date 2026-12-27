@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <string.h>
 #include "../common/plugin.h"
+#include "port_orientation.h"
 #include "port_grid.h"
 #include "port_language.h"
 #include "port_power_status.h"
@@ -44,7 +45,31 @@ static void choose(uint32_t value) {
     step();
 }
 
+static int orientation(void) {
+    return !strcmp(plugin.service, ORIENTATION_NAME);
+}
+
 static void update(uint32_t value, const char *label) {
+    if (orientation()) {
+        static const char *const names[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
+        expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(LIST_SET));
+        FxZ63Menu2ListChunk chunk;
+        assert(Q.bytes == sizeof(chunk));
+        memcpy(&chunk, Q.data, sizeof(chunk));
+        assert(chunk.handle == ROW && chunk.total == 5 && chunk.count == 5);
+        assert(chunk.selected == value && !chunk.reserved && !chunk.offset);
+        for (unsigned i = 0; i < 5; ++i) {
+            const char *expected = i == value ? label : names[i];
+            assert(chunk.labels[i][0] == (i == value ? '*' : ' '));
+            assert(chunk.labels[i][1] == ' ');
+            for (size_t j = 0; j <= strlen(expected); ++j)
+                assert(chunk.labels[i][j + 2] == expected[j]);
+        }
+        response(FX_OK, 0, 0, 0);
+        step();
+        poll();
+        return;
+    }
     expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(UPDATE));
     FxZ63Menu2Update u;
     assert(Q.bytes == sizeof(u));
@@ -58,6 +83,16 @@ static void update(uint32_t value, const char *label) {
 
 static const char *service(uint32_t on) {
     assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == SERVICE_TOKEN);
+    if (orientation()) {
+        static const char *const names[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
+        OrientationSet set;
+        assert(Q.arg[2] == ORIENTATION_SET && Q.bytes == sizeof(set));
+        memcpy(&set, Q.data, sizeof(set));
+        assert(set.direction == on && on <= ORIENTATION_AUTO && !set.reserved);
+        OrientationStatus st = {on, ORIENTATION_READY, POSTURE_UNKNOWN, 0};
+        response(FX_OK, 0, &st, sizeof(st));
+        return names[on];
+    }
     if (!strcmp(plugin.service, GRID_NAME)) {
         GridUnlock g;
         assert(Q.arg[2] == GRID_SET_UNLOCK && Q.bytes == sizeof(g));
@@ -101,11 +136,17 @@ static void setup(void) {
     FxZ63Menu2Row row;
     assert(Q.bytes == sizeof(row));
     memcpy(&row, Q.data, sizeof(row));
-    assert(row.version == 2 && row.size == sizeof(row) && row.control == FX_Z63_MENU2_CONTROL_CHOICE);
-    assert(row.value == 0 && row.option_count == 2 && row.visible && row.enabled);
+    assert(row.version == 2 && row.size == sizeof(row) && !row.value && row.visible && row.enabled);
+    if (orientation()) {
+        assert(row.place == FX_Z63_MENU_PLACE_CAT_VIDEO && row.control == FX_Z63_MENU2_CONTROL_LIST);
+        assert(!row.option_count && !plugin.refresh_ms && plugin.version == ORIENTATION_VERSION);
+    } else {
+        assert(row.control == FX_Z63_MENU2_CONTROL_CHOICE && row.option_count == 2);
+    }
     assert(!strcmp(row.id, plugin.id) && row.place == plugin.place);
     response(FX_OK, ROW, 0, 0);
     step();
+    if (orientation()) update(0, "Off");
     poll();
     api.time_ms = 60000;
     response(FX_EMPTY, 0, 0, 0);
@@ -139,6 +180,17 @@ int main(int argc, char **argv) {
         FxZ63Menu2Event bad = {ROW + 1, 1, 1, 0};
         response(FX_OK, 0, &bad, sizeof(bad));
         assert(fenestra_module_entry(&api.base) != 0);
+        return 0;
+    }
+    if (!strcmp(test, "bad_choice")) {
+        FxZ63Menu2Event bad = {ROW, 1, ORIENTATION_AUTO + 1, 0};
+        response(FX_OK, 0, &bad, sizeof(bad));
+        assert(fenestra_module_entry(&api.base) != 0);
+        return 0;
+    }
+    if (!strcmp(test, "off_idle")) {
+        choose(0);
+        update(0, "Off");
         return 0;
     }
     choose(1);
@@ -181,9 +233,34 @@ int main(int argc, char **argv) {
     }
     int bad = !strcmp(test, "bad_data");
     if (bad) --ex.reply.bytes;
+    if (orientation()) {
+        OrientationStatus st = {1, ORIENTATION_READY, POSTURE_LEVEL, 0};
+        if (!strcmp(test, "wrong_direction")) st.direction = ORIENTATION_180;
+        if (!strcmp(test, "taken")) st.reason = ORIENTATION_TAKEN;
+        if (!strcmp(test, "reserved")) st.reserved = 1;
+        if (!strcmp(test, "bad_posture")) st.posture = POSTURE_UNKNOWN + 1;
+        if (st.direction != 1 || st.reason || st.reserved || st.posture) {
+            response(FX_OK, 0, &st, sizeof(st));
+            bad = 1;
+        }
+        if (!strcmp(test, "set_error")) {
+            response(FX_STATE, 0, 0, 0);
+            bad = 1;
+        }
+    }
     step();
     if (!bad) {
         update(1, label);
+        if (orientation()) {
+            choose(1); /* Already active. No second open or duplicate SET. */
+            update(1, label);
+            for (unsigned turn = 2; turn <= ORIENTATION_AUTO; ++turn) {
+                choose(turn);
+                label = service(turn);
+                step();
+                update(turn, label);
+            }
+        }
         if (plugin.refresh_ms) {
             api.time_ms += plugin.refresh_ms - 1;
             response(FX_EMPTY, 0, 0, 0);
