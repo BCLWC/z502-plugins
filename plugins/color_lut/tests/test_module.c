@@ -54,7 +54,7 @@ static char shown[FX_Z63_MENU2_LIST_MAX][64];
 static uint32_t shown_rows, selected;
 static uint32_t events[8], event_count;
 static int waiting;     /* the module asked for an event and there was none */
-static void press(uint32_t row) { events[event_count++] = row; waiting = 0; }
+static void press(uint32_t row) { events[event_count++] = selected = row; waiting = 0; }    /* the menu moves its mark */
 
 static uint32_t fail_op, fail_result, fail_times;   /* the request to refuse, 0: none */
 static int refused(uint32_t op) {
@@ -207,6 +207,7 @@ static int step(void) {
     FxServiceReply a = {.sequence = Q.sequence};
     a.result = answer(&a);
     ex.reply = a;
+    api.time_ms += 5;
     ++steps;
     return 0;
 }
@@ -214,7 +215,7 @@ static int run(void) {
     for (int i = 0; i < 40000; ++i) {
         const int rc = step();
         if (rc) return rc;
-        if (waiting && s.want == NONE && !event_count) return 0;
+        if (waiting && s.want == NONE && !event_count && !s.looking && !s.old_list) return 0;
         waiting = 0;
     }
     assert(!"does not come to rest");
@@ -224,6 +225,7 @@ static void start(void) {
     memset(&s, 0, sizeof(s));
     memset(&ex, 0, sizeof(ex));
     memset(&cam, 0, sizeof(cam));
+    cam.cache_bytes = 1u << 20;
     lut_bound = menu_bound = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
     waiting = 0;
@@ -233,6 +235,7 @@ static void start(void) {
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
 }
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
+static void steps_of(unsigned n) { while (n--) assert(!step()); }
 static void expect(uint32_t row, const char *text) {
     if (strcmp(shown[row], text)) { printf("row %u: \"%s\", expected \"%s\"\n", row, shown[row], text); assert(0); }
 }
@@ -385,7 +388,7 @@ int main(void) {
     /* the camera let go of the table */
     fail(OP_QUERY, FX_STALE, 1);
     pick(COUNTS);
-    expect(0, "* Off (failed)");
+    expect(0, "* Off (switched off)");
     assert(!lut_bound);
     fail(OP_LUT, FX_STATE, 1);
     pick(ONE_);
@@ -393,6 +396,111 @@ int main(void) {
     assert(!lut_bound);
     pick(ONE_);
     expect(ONE_, "* One");
+
+    /* the main switch: noticed without a choice, a busy camera is not that, and the next choice works at once */
+    static const uint32_t gone[] = {FX_STALE, FX_INTERRUPTED};
+    for (unsigned i = 0; i < 2; ++i) {
+        fail(OP_QUERY, FX_BUSY, 3);
+        steps_of(1500);
+        expect(ONE_, "* One");
+        assert(!fail_times && lut_bound);
+        fail(OP_QUERY, gone[i], 1);
+        steps_of(500);
+        expect(0, "* Off (switched off)");
+        expect(ONE_, "  One");
+        assert(!fail_times && !lut_bound && !selected);
+        pick(ONE_);
+        expect(ONE_, "* One");
+        expect(0, "  Off");
+        /* a choice comes before it was noticed */
+        fail(OP_BEGIN, gone[i], 1);
+        pick(TONES);
+        expect(TONES, "* Tones");
+        expect(0, "  Off");
+        fail(OP_BEGIN, gone[i], 2);
+        pick(ONE_);
+        expect(0, "* Off (switched off)");
+        expect(ONE_, "! One");
+        assert(!lut_bound);
+        fail(OP_LUT, FX_INTERRUPTED, 1);
+        pick(ONE_);
+        expect(0, "* Off (switched off)");
+        pick(ONE_);
+        expect(ONE_, "* One");
+    }
+    steps_of(1000);
+    assert(lut_bound);
+    cam.active_grid = 0;                        /* the service is there but has no table */
+    steps_of(500);
+    expect(0, "* Off (switched off)");
+    pick(ONE_);
+
+    /* no cache */
+    cam.applied = 1234;
+    cam.skipped = 5;
+    cam.cache_bytes = 0;
+    pick(COUNTS);
+    expect(COUNTS, "  Low memory, done 1234");
+    pick(0);
+    expect(COUNTS, "  Done 1234, skipped 5");
+    cam.cache_bytes = 1u << 20;
+
+    /* a choice while a recipe is loading: at each place of it */
+    for (int what = 0; what < 5; ++what) for (unsigned at = 8; at < 1200; at += 97) {
+        pick(TONES);
+        s.cube[0].grid = s.cube[1].grid = 0;
+        const uint32_t had = commits;
+        opens = 0;
+        press(BOTH);
+        for (unsigned i = 0; i < at; ++i) assert(!step());
+        const int before_end = commits == had;
+        static const uint32_t rows_[] = {0, ONE_, BOTH, COUNTS, RELOAD};
+        press(rows_[what]);
+        const unsigned from = steps;
+        if (!what) {
+            while (lut_bound) assert(!step());
+            assert(steps - from < 90);          /* 0.45 s */
+            if (before_end && at < 1000) assert(commits == had);
+        }
+        assert(!run() && !files_bound && open_file < 0);
+        if (what == 0 || what == 4) { expect(0, "* Off"); expect(BOTH, "  Both"); assert(!lut_bound && !selected); }
+        if (what == 1) { expect(ONE_, "* One"); expect(BOTH, "  Both"); check_table(&one, 0, 0); assert(selected == ONE_); }
+        if (what == 2 || what == 3) { expect(BOTH, "* Both"); check_table(&one, &two, 0); assert(selected == BOTH); }
+        if (what == 3) assert(commits == had + 1 && opens == 2);
+        if (what == 2) assert(opens == 2);
+    }
+
+    /* a choice on the old list while the new one is read, or while that fails */
+    pick(ONE_);
+    for (int broken = 0; broken < 2; ++broken) {
+        const uint32_t had = commits;
+        if (broken) put_file("RECIPES.TXT", "x\n");
+        press(RELOAD);
+        while (!files_bound) assert(!step());
+        press(ONE_);
+        assert(!run() && commits == had && !lut_bound && !selected);
+        expect(0, broken ? "* Off (list line 1)" : "* Off");
+        assert(shown_rows == (broken ? 2 : 10));
+    }
+    put_file("RECIPES.TXT", list);
+    pick(1);
+    pick(ONE_);
+    expect(ONE_, "* One");
+    /* also at the moment the new list appears */
+    unsigned ignored = 0;
+    for (unsigned at = 0; at < 40; ++at) {
+        pick(RELOAD);
+        press(RELOAD);
+        for (unsigned i = 0; i < at; ++i) assert(!step());
+        const uint32_t had = commits;
+        press(ONE_);
+        assert(!run());
+        /* taken or not, the mark of the menu tells the truth */
+        assert(selected == s.active && s.active == (commits == had ? 0u : (uint32_t)ONE_));
+        ignored += commits == had;
+    }
+    assert(ignored > 5 && ignored < 40);
+    pick(ONE_);
 
     /* a new list: back to the camera's colours, files are read again */
     put_file("RECIPES.TXT", "chroma=crcb\n[New]\nbase=ONE.CUBE\n");

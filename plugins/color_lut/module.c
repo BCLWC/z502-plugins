@@ -7,6 +7,7 @@
 #include "recipes.h"
 
 #define FOLDER "LUTS\\"
+enum { LOOK_MS = 250, WATCH_MS = 1000 };
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 3 };
 enum { NODES = COLOR_LUT_CHUNK_MAX / COLOR_LUT_NODE_BYTES };
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
@@ -16,8 +17,8 @@ _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
              SERVICE, BEGIN, CHUNK, COMMIT, QUERY, SERVICE_DONE };
-enum Job { IDLE, TEXT, RECIPE, STATUS };
-enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, FAILED };
+enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH };
+enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
     FxSdkClient client;
@@ -29,6 +30,10 @@ static struct {
     uint32_t row, list_at, want;            /* want: the last row that was chosen, or NONE */
     uint32_t active, chosen, failed;        /* recipe + 1, 0: none */
     uint32_t number, read, slot, sent, crc, status_known;
+    uint64_t now, looked, watched;          /* ms */
+    uint32_t looking;                       /* asks for a choice while a recipe is loading */
+    uint32_t old_list, ignored;             /* choices up to the next FX_EMPTY were made on the list before */
+    uint32_t reopened;
     ColorLutStatus status;
     char cube_name[2][RECIPE_FILE];         /* what cube[] holds */
     Recipes recipes;
@@ -66,13 +71,17 @@ static uint32_t rows(void) { return 1u + s.recipes.count + (s.recipes.count ? (u
 static void off_row(Text t) {
     static const char *const text[] = {"Off", "Off (no RECIPES.TXT)", "Off (list line ", "Off (no cube file)", "Off (cube line ",
         "Off (cube not usable)", "Off (cube too short)", "Off (card error)", "Off (camera busy)", "Off (no memory)",
-        "Off (not installed)", "Off (failed)"};
+        "Off (not installed)", "Off (switched off)", "Off (failed)"};
     uint32_t at = add(t, 2u, text[s.note]);
     if (s.note == LIST_LINE || s.note == CUBE_LINE) add(t, add_number(t, at, s.number), ")");
 }
 
 static void count_row(Text t) {
     if (!s.status_known) { add(t, 2u, "Status"); return; }
+    if (s.active && !s.status.cache_bytes) {        /* correct, but each picture takes much longer */
+        add_number(t, add(t, 2u, "Low memory, done "), s.status.applied);
+        return;
+    }
     const uint32_t at = add_number(t, add(t, 2u, "Done "), s.status.applied);
     add_number(t, add(t, at, ", skipped "), s.status.skipped);
 }
@@ -158,6 +167,7 @@ static void give_up(enum Note note, uint32_t number) {
 
 static void choose(uint32_t row) {
     const uint32_t n = s.recipes.count;
+    s.reopened = 0;
     if (row >= rows()) { next(); return; }      /* the list got shorter meanwhile */
     if (row > n + 1u) s.job = STATUS;
     else {
@@ -168,6 +178,7 @@ static void choose(uint32_t row) {
         else {
             /* the files may be others now */
             s.job = TEXT;
+            s.old_list = 1u;
             s.active = s.cube[0].grid = s.cube[1].grid = 0;
             s.status_known = 0;
         }
@@ -228,7 +239,7 @@ static FxResult menu(const FxServiceModule *api, uint32_t op, const void *data, 
 
 static FxResult submit(const FxServiceModule *api) {
     FxFileRequest file = {0};
-    switch (s.phase) {
+    switch (s.looking ? POLL : s.phase) {
     case MENU:
         return fx_sdk_open(&s.client, api, FX_Z63_MENU_BINDING, FX_Z63_MENU_VERSION);
     case REGISTER: {
@@ -308,12 +319,19 @@ static FxResult submit(const FxServiceModule *api) {
 /* ---- answers ---- */
 static void error(uint32_t result) {
     enum Note note = FAILED;
-    if (result == FX_BUSY) note = BUSY;
+    /* The main switch of Fenestra takes the table away. After it is on again the service has to be opened anew. */
+    const int gone = result == FX_STALE || result == FX_INTERRUPTED;
+    if (gone && s.phase >= BEGIN && s.phase <= QUERY) {
+        s.active = 0;
+        if (s.job == RECIPE && !s.reopened) { s.reopened = 1u; s.phase = SERVICE_DONE; return; }
+        note = SWITCHED_OFF;
+    }
+    else if (result == FX_INTERRUPTED && s.phase == SERVICE) note = SWITCHED_OFF;
+    else if (result == FX_BUSY) note = BUSY;
     else if (result == FX_BUDGET) note = MEMORY;
     else if (s.phase == OPEN && result == FX_EMPTY) note = s.job == TEXT ? NO_LIST : NO_CUBE;
     else if (s.phase >= FILES && s.phase <= CLOSE) note = CARD;
     else if (s.phase == SERVICE || s.phase == BEGIN) note = NOT_READY;
-    if (result == FX_STALE && s.phase >= BEGIN && s.phase <= QUERY) s.active = 0;   /* the camera has let go of it */
     give_up(note, 0u);
 }
 
@@ -339,12 +357,62 @@ static void read_some(const FxServiceReply *reply) {
     if (r != LUT_OK || s.read > FILE_BYTES_MAX) give_up(r == LUT_E_SYNTAX ? CUBE_LINE : CUBE_KIND, s.parser.line_no);
 }
 
+static int chosen(const FxServiceReply *reply) {
+    FxZ63Menu2Event event;
+    if (reply->bytes != sizeof(event)) return 0;
+    copy(&event, reply->data, sizeof(event));
+    if (event.handle != s.row || event.event != 1u || event.reserved) return 0;
+    if (s.old_list) s.ignored = 1u;
+    else s.want = event.value;
+    return 1;
+}
+
+/* The answer to a look at the menu while a recipe is loading. Another choice ends the loading, POLL then does it. */
+static int look(const FxServiceReply *reply) {
+    if (reply->result == FX_OK) return chosen(reply);       /* there may be more */
+    if (reply->result != FX_EMPTY && reply->result != FX_BUSY) return 0;
+    s.looking = 0;
+    s.looked = s.now;
+    if (s.want == s.chosen) s.want = NONE;
+    else if (s.want <= s.recipes.count + 1u) {              /* status can wait */
+        s.job = IDLE;
+        s.file = 0;
+        next();
+    }
+    return 1;
+}
+
+/* Is the table still in use? The list is sent again only if it is not. */
+static int watch(const FxServiceReply *reply) {
+    ColorLutStatus now;
+    s.watched = s.now;
+    if (reply->result == FX_OK) {
+        if (reply->bytes != sizeof(now)) return 0;
+        copy(&now, reply->data, sizeof(now));
+    }
+    if (reply->result == FX_BUSY || (reply->result == FX_OK && now.active_grid)) {
+        s.job = IDLE;
+        s.phase = POLL;
+        return 1;
+    }
+    s.active = 0;
+    give_up(SWITCHED_OFF, 0u);
+    return 1;
+}
+
 /* 0: nothing sensible can be done, leave. The Port then takes everything back. */
 static int consume(const FxServiceReply *reply) {
+    if (s.looking) return look(reply);
+    if (s.job == WATCH) return watch(reply);
     if (s.phase == POLL && reply->result == FX_EMPTY) {
         s.tries = 0;
+        s.looked = s.now;
+        s.old_list = 0;
+        /* the menu has moved its own mark to the choice that was ignored */
+        if (s.ignored) { s.ignored = 0; s.phase = LIST; s.list_at = 0; return 1; }
         /* only the last of several quick choices counts */
         if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
+        else if (s.active && s.service && s.now - s.watched >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
         return 1;
     }
     if (reply->result == FX_BUSY && s.tries++ < TRIES) return 1;
@@ -372,14 +440,9 @@ static int consume(const FxServiceReply *reply) {
         if (s.job != IDLE) next();
         else s.phase = POLL;
         break;
-    case POLL: {
-        FxZ63Menu2Event event;
-        if (reply->bytes != sizeof(event)) return 0;
-        copy(&event, reply->data, sizeof(event));
-        if (event.handle != s.row || event.event != 1u || event.reserved) return 0;
-        s.want = event.value;
+    case POLL:
+        if (!chosen(reply)) return 0;
         break;
-    }
     case FILES:
         if (!(s.files = reply->value[0])) return 0;
         next();
@@ -463,6 +526,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
     }
     if (api->owner != s.owner || api->generation != s.generation) return 3;
     if (api->event == FX_EVENT_STOP || s.stopping) return stop(api) == FX_OK ? 0 : 4;
+    s.now = api->time_ms;
     if (s.client.pending) {
         /* the exchange is written again by submit() */
         static FxServiceReply reply;
@@ -470,5 +534,6 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (rc == FX_BUSY) return 0;
         if (rc != FX_OK || !consume(&reply)) return 5;
     }
+    if (s.job == RECIPE && (s.phase == READ || s.phase == CHUNK) && s.now - s.looked >= LOOK_MS) s.looking = 1u;
     return submit(api) == FX_OK ? 0 : 6;
 }
