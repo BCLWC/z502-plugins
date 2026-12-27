@@ -8,7 +8,7 @@
 
 - 目标机型：Nikon Z50II（固件 C 1.03）
 - 依赖服务：`z63.menu`、`camera.color.lut` v1（`port_color_lut.h`）、`z63.file`
-- `z63.file` 需要 `FX_SDK_FILES` 权限。`tools/build.py` 必须为声明了 `z63.file` 的插件加上这一位，否则读卡时显示 `Off (card error)`。
+- `z63.file` 需要 `FX_SDK_FILES` 权限。`tools/build.py` 会自动加上。
 - 内存：插件约 0.45 MB；相机端另需约 0.3 MB，换表期间约 0.6 MB，空间足够时再用 1 MB 作颜色缓存。
 - 已知限制：只处理直出 JPEG。NEF、NEF 内嵌预览、最小缩略图、取景画面和视频不变。默认关闭，仅本次会话生效，不写机身 Flash/NVM。
 
@@ -63,7 +63,7 @@ shadow = -2
 
 - 宿主单测：通过。`tests/` 覆盖文件解析、配方计算、菜单、分片传输、忙重试、各类错误和任意时刻停止，并用 ASan/UBSan 跑过。
 - 与相机端服务的宿主联调：通过。5 个 13 格 `.cube`、6 个配方，输出与独立参考实现逐字节一致。
-- `.wlm` 打包：通过（需要 `infra/file-capability` 分支的 `tools/build.py`），未运行。
+- `.wlm` 打包：通过，未运行。
 - QEMU 离线验证：未测
 - 物理 Z50II 真机验收：未测
 
