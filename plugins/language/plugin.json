@@ -1,1 +1,1 @@
-{"feature":"z502.language","version":"0.1.0","service":"camera.system.language"}
+{"feature":"z502.language","version":"0.1.1","service":"camera.system.language","extra_services":["card.files"]}

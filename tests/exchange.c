@@ -11,7 +11,11 @@
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
 static FxServiceModule api;
-enum { MENU_TOKEN = 51, ROW = 7, SERVICE_TOKEN = 89 };
+enum { MENU_TOKEN = 51, ROW = 7, SERVICE_TOKEN = 89, CFG_TOKEN = 77, CFG_FD = 5 };
+static uint8_t cfg_data[Z502_CFG_BYTES];
+static uint32_t cfg_len, cfg_writes;
+static int cfg_no_bind;
+static int cfg_read_close_fail, cfg_write_fail_open, cfg_write_short, cfg_write_fail, cfg_write_fail_close;
 #define MENU_OP(op) ((FX_Z63_MENU2_VERSION << 8) | FX_Z63_MENU2_##op)
 #define Q ex.request
 
@@ -29,6 +33,101 @@ static void step(void) {
 
 static void expect(uint32_t op, uint64_t token, uint32_t sub) {
     assert(Q.arg[0] == op && Q.arg[1] == token && Q.arg[2] == sub);
+}
+
+static void poll(void);
+
+static void cfg_name_ok(const FxFileRequest *req) {
+    for (size_t i = 0; i <= strlen(plugin.cfg); ++i) assert(req->name[i] == plugin.cfg[i]);
+}
+
+/* Answer the boot-time card.files bind/open/read/close. Leaves the next plugin request pending. */
+static void cfg_read_boot(void) {
+    assert(Q.arg[0] == FX_BIND_OPEN && !strcmp((const char *)Q.data, Z502_CFG_BINDING));
+    if (cfg_no_bind) {
+        response(FX_CAPABILITY, 0, 0, 0);
+        step();
+        return;
+    }
+    response(FX_OK, CFG_TOKEN, 0, 0);
+    step();
+    FxFileRequest req;
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_OPEN);
+    assert(Q.bytes == sizeof(req));
+    memcpy(&req, Q.data, sizeof(req));
+    assert(req.mode == FX_FILE_READ_ONLY && !req.handle && !req.bytes);
+    cfg_name_ok(&req);
+    if (!cfg_len) {
+        response(FX_EMPTY, 0, 0, 0);
+        step();
+        return;
+    }
+    response(FX_OK, CFG_FD, 0, 0);
+    step();
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_READ);
+    memcpy(&req, Q.data, sizeof(req));
+    assert(req.handle == CFG_FD && req.bytes == Z502_CFG_BYTES);
+    response(FX_OK, 0, cfg_data, cfg_len);
+    step();
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_CLOSE);
+    memcpy(&req, Q.data, sizeof(req));
+    assert(req.handle == CFG_FD);
+    response(cfg_read_close_fail ? FX_IO : FX_OK, 0, 0, 0);
+    cfg_read_close_fail = 0;
+    step();
+}
+
+/* Answer the pending card.files write sequence; leaves the next POLL (menu EVENT) pending. */
+static void cfg_write_answer(void) {
+    FxFileRequest req;
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_OPEN);
+    assert(Q.bytes == sizeof(req));
+    memcpy(&req, Q.data, sizeof(req));
+    assert(req.mode == FX_FILE_WRITE_TRUNCATE && !req.handle && !req.bytes);
+    cfg_name_ok(&req);
+    if (cfg_write_fail_open) {
+        cfg_write_fail_open = 0;
+        response(FX_IO, 0, 0, 0);
+        step();
+        return;
+    }
+    response(FX_OK, CFG_FD, 0, 0);
+    step();
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_WRITE);
+    Z502CfgWrite w;
+    assert(Q.bytes == sizeof(w));
+    memcpy(&w, Q.data, sizeof(w));
+    assert(w.req.handle == CFG_FD && w.req.bytes == Z502_CFG_BYTES);
+    if (cfg_write_short) {
+        cfg_write_short = 0;
+        memcpy(cfg_data, w.record, Z502_CFG_BYTES - 1u);
+        cfg_len = Z502_CFG_BYTES - 1u;
+        response(FX_OK, Z502_CFG_BYTES - 1u, 0, 0);
+    } else if (cfg_write_fail) {
+        cfg_write_fail = 0;
+        response(FX_IO, 0, 0, 0);
+    } else {
+        memcpy(cfg_data, w.record, Z502_CFG_BYTES);
+        cfg_len = Z502_CFG_BYTES;
+        ++cfg_writes;
+        response(FX_OK, Z502_CFG_BYTES, 0, 0);
+    }
+    step();
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN && Q.arg[2] == FX_FILE_CLOSE);
+    memcpy(&req, Q.data, sizeof(req));
+    assert(req.handle == CFG_FD);
+    response(cfg_write_fail_close ? FX_IO : FX_OK, 0, 0, 0);
+    cfg_write_fail_close = 0;
+    step();
+}
+
+/* One idle poll round: FX_EMPTY is answered, a pending config write is served, then EVENT again. */
+static void idle_step(void) {
+    poll();
+    response(FX_EMPTY, 0, 0, 0);
+    step();
+    if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN) cfg_write_answer();
+    poll();
 }
 
 static void poll(void) {
@@ -167,9 +266,25 @@ static void setup(void) {
     assert(!strcmp(row.id, plugin.id) && row.place == plugin.place);
     response(FX_OK, ROW, 0, 0);
     step();
-    if (orientation() || highlight()) update(0, "Off");
-    poll();
-    api.time_ms = 60000;
+    cfg_read_boot();
+    uint32_t saved[3];
+    int restored = cfg_len == Z502_CFG_BYTES && z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, saved);
+    if (restored && saved[0] >= ((orientation() || highlight()) ? count() : 2u)) restored = 0;
+    if (restored && saved[0]) {
+        expect(FX_BIND_OPEN, 1, 0);
+        assert(!strcmp((const char *)Q.data, plugin.service));
+        response(FX_OK, SERVICE_TOKEN, 0, 0);
+        step();
+        const char *label = service(1);
+        step();
+        update(1, label);
+    } else {
+        if (orientation() || highlight()) update(0, "Off");
+        poll();
+    }
+    /* Restored periodic monitors are sampled at APPLY; keep their first idle
+     * tick below the refresh interval so the caller still sees the EVENT poll. */
+    api.time_ms = restored ? 1u : 60000u;
     response(FX_EMPTY, 0, 0, 0);
     step();
     poll();
@@ -191,7 +306,91 @@ int main(int argc, char **argv) {
         assert(fenestra_module_entry(&api.base) != 0 && Q.sequence == 0);
         return 0;
     }
+    if (!strcmp(test, "restore")) {
+        z502_cfg_encode(cfg_data, plugin.cfg, 1u, 0u, 0u);
+        cfg_len = Z502_CFG_BYTES;
+    } else if (!strcmp(test, "corrupt")) {
+        for (uint32_t i = 0; i < Z502_CFG_BYTES; ++i) cfg_data[i] = (uint8_t)(0xa5u ^ i);
+        cfg_len = Z502_CFG_BYTES;
+    } else if (!strcmp(test, "short_cfg")) {
+        z502_cfg_encode(cfg_data, plugin.cfg, 1u, 0u, 0u);
+        cfg_len = Z502_CFG_BYTES - 1u;
+    } else if (!strcmp(test, "foreign_cfg")) {
+        z502_cfg_encode(cfg_data, "OTHER.CFG", 1u, 0u, 0u);
+        cfg_len = Z502_CFG_BYTES;
+    } else if (!strcmp(test, "bad_value")) {
+        z502_cfg_encode(cfg_data, plugin.cfg, 0xffffffffu, 0u, 0u);
+        cfg_len = Z502_CFG_BYTES;
+    }
+    if (!strcmp(test, "no_cfg")) cfg_no_bind = 1;
+    if (!strcmp(test, "read_close_error")) {
+        z502_cfg_encode(cfg_data, plugin.cfg, 1u, 0u, 0u);
+        cfg_len = Z502_CFG_BYTES;
+        cfg_read_close_fail = 1;
+    }
     setup();
+    if (!strcmp(test, "restore") || !strcmp(test, "no_cfg") ||
+        !strcmp(test, "read_close_error")) return 0;
+    if (!strcmp(test, "corrupt") || !strcmp(test, "short_cfg") ||
+        !strcmp(test, "foreign_cfg") || !strcmp(test, "bad_value")) {
+        assert(!cfg_writes && !cfg_no_bind);
+        return 0;
+    }
+    if (!strcmp(test, "persist")) {
+        choose(1);
+        expect(FX_BIND_OPEN, 1, 0);
+        assert(!strcmp((const char *)Q.data, plugin.service));
+        response(FX_OK, SERVICE_TOKEN, 0, 0);
+        step();
+        const char *label = service(1);
+        step();
+        update(1, label);
+        response(FX_EMPTY, 0, 0, 0);
+        step();
+        cfg_write_answer();
+        uint32_t v[3] = {0, 0, 0};
+        assert(cfg_len == Z502_CFG_BYTES &&
+               z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, v) && v[0] == 1u);
+        poll();
+        choose(0);
+        if (!plugin.refresh_ms) {
+            (void)service(0);
+            step();
+        }
+        expect(FX_BIND_CLOSE, SERVICE_TOKEN, 0);
+        response(FX_OK, 0, 0, 0);
+        step();
+        update(0, "Off");
+        response(FX_EMPTY, 0, 0, 0);
+        step();
+        cfg_write_answer();
+        assert(z502_cfg_decode(cfg_data, Z502_CFG_BYTES, plugin.cfg, v) && v[0] == 0u);
+        poll();
+        return 0;
+    }
+    if (!strncmp(test, "write_", 6)) {
+        choose(1);
+        expect(FX_BIND_OPEN, 1, 0);
+        response(FX_OK, SERVICE_TOKEN, 0, 0);
+        step();
+        const char *label = service(1);
+        step();
+        update(1, label);
+        if (!strcmp(test, "write_open")) cfg_write_fail_open = 1;
+        else if (!strcmp(test, "write_short")) cfg_write_short = 1;
+        else if (!strcmp(test, "write_io")) cfg_write_fail = 1;
+        else if (!strcmp(test, "write_close")) cfg_write_fail_close = 1;
+        else assert(0);
+        idle_step(); /* first attempt fails at the injected phase, leaves EVENT pending */
+        uint32_t v[3] = {0, 0, 0};
+        if (!strcmp(test, "write_open") || !strcmp(test, "write_io") ||
+            !strcmp(test, "write_short"))
+            assert(!z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, v));
+        idle_step(); /* next idle tick retries and commits the complete record */
+        assert(cfg_writes >= 1u && cfg_len == Z502_CFG_BYTES &&
+               z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, v) && v[0] == 1u);
+        return 0;
+    }
     if (!strcmp(test, "stale")) {
         ++api.generation;
         assert(fenestra_module_entry(&api.base) != 0);
@@ -248,6 +447,8 @@ int main(int argc, char **argv) {
         step();
         expect(FX_BIND_CLOSE, SERVICE_TOKEN, 0);
         step();
+        expect(FX_BIND_CLOSE, CFG_TOKEN, 0);
+        step();
         expect(FX_BIND_CLOSE, MENU_TOKEN, 0);
         assert(fenestra_module_entry(&api.base) == 0 && Q.operation == FX_S_EVENT);
         return 0;
@@ -299,6 +500,7 @@ int main(int argc, char **argv) {
             api.time_ms += plugin.refresh_ms - 1;
             response(FX_EMPTY, 0, 0, 0);
             step();
+            if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN) cfg_write_answer();
             poll();
             ++api.time_ms;
             response(FX_EMPTY, 0, 0, 0);

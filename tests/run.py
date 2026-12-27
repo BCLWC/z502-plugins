@@ -20,6 +20,9 @@ SDK = Path(os.environ.get("FENESTRA_SDK", ROOT / "sdk")).resolve()
 SDK_AVAILABLE = (SDK / "SDK-INVENTORY.json").is_file()
 CASES = ("cycle", "busy", "unavailable", "bad_data", "invalid_event", "stale",
          "stopping", "bad_api", "retry_limit", "close_error")
+PERSIST_CASES = ("persist", "restore", "no_cfg", "corrupt", "short_cfg", "foreign_cfg",
+                 "bad_value", "read_close_error", "write_open", "write_short", "write_io",
+                 "write_close")
 
 
 def _clean_host_env():
@@ -76,10 +79,12 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(shutter["id"], "shuttr")
         self.assertEqual(build.entry_source(shutter), ROOT / "common/wav.c")
         self.assertEqual(build.required_services(shutter),
-                         ["z63.menu", "camera.photo.wav_shutter", "z63.file"])
+                         ["z63.menu", "camera.photo.wav_shutter", "z63.file", "card.files"])
         self.assertEqual(build.required_capabilities(shutter), 0x250000)
         ordinary = json.loads((ROOT / "plugins/orientation/plugin.json").read_bytes())
-        self.assertEqual(build.required_capabilities(ordinary), 0x210000)
+        self.assertEqual(build.required_services(ordinary),
+                         ["z63.menu", "camera.video.orientation", "card.files"])
+        self.assertEqual(build.required_capabilities(ordinary), 0x250000)
 
     def test_scene_capabilities(self):
         hud = {"service": "camera.display.scene"}
@@ -210,7 +215,10 @@ WAV_CASES = ("cycle", "busy", "bad_wav", "bad_data", "rates", "truncated", "over
              "publish_refused", "query_mismatch", "query_refused", "preview_refused", "invalid_event",
              "stale", "stopping", "bad_api", "retry_limit", "close_error", "eight", "volume",
              "manifest", "manifest_bad_name", "manifest_duplicate", "manifest_nine", "manifest_too_long",
-             "short_dir", "silent_sound")
+             "short_dir", "silent_sound", "cfg_persist", "cfg_no_bind", "cfg_failure_not_saved",
+             "cfg_corrupt", "cfg_short", "cfg_bad_value", "restore_active", "restore_with_silent",
+             "restore_silent_only", "restore_failure_keeps", "cfg_read_close_error",
+             "cfg_write_open", "cfg_write_short", "cfg_write_io", "cfg_write_close")
 for directory in directories:
     descriptor = json.loads((directory / "plugin.json").read_bytes())
     if descriptor.get("menu") != "custom":
@@ -219,7 +227,10 @@ for directory in directories:
         if directory.name == "highlight":
             extra = ("bad_choice", "off_idle", "wrong_offset", "taken", "reserved",
                      "bad_photo", "bad_video", "bad_limit", "set_error")
-        cases = WAV_CASES if directory.name == "shutter" else CASES + extra
+        if directory.name in ("shutter", "hud_demo", "rec_beep"):
+            cases = WAV_CASES if directory.name == "shutter" else ()
+        else:
+            cases = CASES + PERSIST_CASES + extra
         for case in cases:
             setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
     if (directory / "tests").is_dir():

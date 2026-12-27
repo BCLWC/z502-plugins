@@ -3,7 +3,8 @@
 
 const Plugin plugin = {
     "z502_language", LANGUAGE_NAME, u"Unlock languages", u"Keep the current language. Session only.",
-    LANGUAGE_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 0u, 10
+    LANGUAGE_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 0u, 10,
+    "LANG.CFG"
 };
 
 FxResult request(FxSdkClient *client, const FxServiceModule *api, uint64_t handle, uint32_t enable) {

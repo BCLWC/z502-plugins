@@ -6,11 +6,12 @@
       "name": "battery",
       "id": "battery",
       "feature": "z502.battery",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "toggle",
       "required_services": [
         "z63.menu",
-        "camera.power.status"
+        "camera.power.status",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/battery"
@@ -36,11 +37,12 @@
       "name": "grid",
       "id": "grid",
       "feature": "z502.grid",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "toggle",
       "required_services": [
         "z63.menu",
-        "camera.display.grid"
+        "camera.display.grid",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/grid"
@@ -49,11 +51,12 @@
       "name": "highlight",
       "id": "hilight",
       "feature": "z502.highlight",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "list",
       "required_services": [
         "z63.menu",
-        "camera.exposure.highlight"
+        "camera.exposure.highlight",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/highlight"
@@ -62,11 +65,12 @@
       "name": "hud_demo",
       "id": "huddemo",
       "feature": "z502.huddemo",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "menu": "custom",
       "required_services": [
         "z63.menu",
-        "camera.display.scene"
+        "camera.display.scene",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/hud_demo",
@@ -78,11 +82,12 @@
       "name": "language",
       "id": "language",
       "feature": "z502.language",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "toggle",
       "required_services": [
         "z63.menu",
-        "camera.system.language"
+        "camera.system.language",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/language"
@@ -91,11 +96,12 @@
       "name": "memory",
       "id": "memory",
       "feature": "z502.memory",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "toggle",
       "required_services": [
         "z63.menu",
-        "module.memory"
+        "module.memory",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/memory"
@@ -104,11 +110,12 @@
       "name": "orientation",
       "id": "orient",
       "feature": "z502.orientation",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "menu": "list",
       "required_services": [
         "z63.menu",
-        "camera.video.orientation"
+        "camera.video.orientation",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/orientation"
@@ -117,11 +124,12 @@
       "name": "rec_beep",
       "id": "recbeep",
       "feature": "z502.rec_beep",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "menu": "custom",
       "required_services": [
         "z63.menu",
-        "camera.video.rec_beep"
+        "camera.video.rec_beep",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/rec_beep"
@@ -130,12 +138,13 @@
       "name": "shutter",
       "id": "shuttr",
       "feature": "z502.shutter",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "menu": "wav",
       "required_services": [
         "z63.menu",
         "camera.photo.wav_shutter",
-        "z63.file"
+        "z63.file",
+        "card.files"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/shutter"

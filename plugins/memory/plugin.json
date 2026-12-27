@@ -1,1 +1,1 @@
-{"feature":"z502.memory","version":"0.1.0","service":"module.memory"}
+{"feature":"z502.memory","version":"0.1.1","service":"module.memory","extra_services":["card.files"]}

@@ -1,14 +1,30 @@
-/* The command array must outlive the entry that submits its address. */
+/* The command array must outlive the entry that submits its address.
+ *
+ * The On/Off choice is saved in <boot>:\FENESTRA\HUDDEMO.CFG through card.files
+ * and restored at boot; an unavailable binding or invalid file means Off. */
 #include "../../common/plugin.h"
 #include "port_scene_view.h"
 
-enum Phase { MENU, REGISTER, POLL, OPEN, VIEW, DRAW, HIDE, CLOSE, UPDATE };
+#define HUD_CFG_NAME "HUDDEMO.CFG"
+
+enum Phase {
+    MENU, REGISTER, POLL, OPEN, VIEW, DRAW, HIDE, CLOSE, UPDATE,
+    CFG_BIND, CFG_RD_OPEN, CFG_RD_READ, CFG_RD_CLOSE,
+    CFG_WR_OPEN, CFG_WRITE, CFG_WR_CLOSE
+};
 static FxSdkClient client;
 static enum Phase phase;
-static uint64_t menu, scene;
-static uint32_t row, owner, generation, stopping, retries, painted;
+static uint64_t menu, scene, cfg;
+static uint32_t row, owner, generation, stopping, retries, painted, want_on;
+static uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed;
 static volatile FxSceneView view; /* Last complete reply for debugger inspection. */
 static FxSceneCommand boxes[8];
+
+static FxResult cfg_call(const FxServiceModule *api, uint32_t command,
+                         const void *data, uint32_t bytes)
+{
+    return fx_sdk_platform(&client, api, FX_BIND_CALL, cfg, command, 0, data, bytes);
+}
 
 static int layout(const FxServiceReply *reply)
 {
@@ -42,38 +58,133 @@ static int layout(const FxServiceReply *reply)
     return 1;
 }
 
+static void mark_dirty(void)
+{
+    cfg_dirty = cfg ? 1u : 0u;
+    cfg_tries = 0u;
+}
+
+/* Reading the saved choice finished: apply On or settle on Off. */
+static void restore_done(void)
+{
+    if (want_on) phase = scene ? UPDATE : OPEN;
+    else phase = POLL;
+}
+
 static int consume(const FxServiceReply *r)
 {
     if (r->result == FX_BUSY && retries++ < 3u) return 1;
     retries = 0;
-    if (phase == POLL && r->result == FX_EMPTY) { phase = scene ? VIEW : POLL; return 1; }
+    if (phase == CFG_BIND) {
+        if (r->result == FX_OK && r->value[0]) {
+            cfg = r->value[0];
+            phase = CFG_RD_OPEN;
+        } else {
+            cfg = 0;
+            want_on = 0;
+            restore_done();
+        }
+        return 1;
+    }
+    if (phase == CFG_RD_OPEN) {
+        if (r->result == FX_OK && r->value[0] && r->value[0] <= UINT32_MAX) {
+            cfg_file = (uint32_t)r->value[0];
+            phase = CFG_RD_READ;
+        } else {
+            want_on = 0;
+            restore_done(); /* absent or unreadable: keep the default */
+        }
+        return 1;
+    }
+    if (phase == CFG_RD_READ) {
+        uint32_t v[3] = {0u, 0u, 0u};
+        if (r->result == FX_OK && r->bytes <= FX_SERVICE_BYTES &&
+            z502_cfg_decode(r->data, r->bytes, HUD_CFG_NAME, v) && v[0] <= 1u)
+            want_on = v[0];
+        phase = CFG_RD_CLOSE;
+        return 1;
+    }
+    if (phase == CFG_RD_CLOSE) {
+        /* The value was already copied or rejected; read-only close failure
+         * must not suppress the menu. */
+        cfg_file = 0;
+        restore_done();
+        return 1;
+    }
+    if (phase == CFG_WR_OPEN) {
+        if (r->result == FX_OK && r->value[0] && r->value[0] <= UINT32_MAX) {
+            cfg_file = (uint32_t)r->value[0];
+            phase = CFG_WRITE;
+        } else {
+            if (++cfg_tries >= 3u) { cfg_dirty = 0; cfg_tries = 0; }
+            phase = POLL;
+        }
+        return 1;
+    }
+    if (phase == CFG_WRITE) {
+        cfg_failed = (r->result != FX_OK || r->value[0] != Z502_CFG_BYTES) ? 1u : 0u;
+        phase = CFG_WR_CLOSE;
+        return 1;
+    }
+    if (phase == CFG_WR_CLOSE) {
+        cfg_file = 0;
+        if (cfg_failed || r->result != FX_OK) {
+            cfg_failed = 0;
+            if (++cfg_tries >= 3u) { cfg_dirty = 0; cfg_tries = 0; }
+        } else {
+            cfg_dirty = 0;
+            cfg_tries = 0;
+        }
+        phase = POLL;
+        return 1;
+    }
+    if (phase == POLL && r->result == FX_EMPTY) {
+        if (cfg_dirty && cfg && cfg_tries < 3u) {
+            cfg_failed = 0;
+            phase = CFG_WR_OPEN;
+            return 1;
+        }
+        phase = scene ? VIEW : POLL;
+        return 1;
+    }
     if (phase == DRAW && r->result == FX_STATE) { painted = 0; phase = POLL; return 1; }
     if (r->result != FX_OK) {
-        if (phase == OPEN) phase = UPDATE;
-        else if (phase == DRAW || phase == VIEW || phase == HIDE) phase = CLOSE;
+        /* A service/layout refusal is not a saved choice. Clear only the
+         * pending write; an explicit Off still reaches CLOSE/HIDE below. */
+        if (phase == OPEN) { want_on = 0; cfg_dirty = 0; cfg_tries = 0; phase = UPDATE; }
+        else if (phase == DRAW || phase == VIEW) {
+            want_on = 0; cfg_dirty = 0; cfg_tries = 0; phase = CLOSE;
+        }
+        else if (phase == HIDE) phase = CLOSE;
         else return 0;
         return 1;
     }
     switch (phase) {
     case MENU: menu = r->value[0]; phase = REGISTER; return menu != 0;
     case REGISTER:
-        row = (uint32_t)r->value[0]; phase = POLL;
+        row = (uint32_t)r->value[0];
+        phase = CFG_BIND;
         return row != 0 && row == r->value[0];
     case POLL: {
         FxZ63Menu2Event event;
         if (r->bytes != sizeof event) return 0;
         copy_bytes(&event, r->data, sizeof event);
         if (event.handle != row || event.reserved || event.event != 1 || event.value > 1) return 0;
+        want_on = event.value ? 1u : 0u;
+        mark_dirty();
         if (event.value) phase = scene ? UPDATE : OPEN;
         else phase = scene ? HIDE : UPDATE;
         break;
     }
     case OPEN: scene = r->value[0]; painted = 0; phase = UPDATE; return scene != 0;
-    case VIEW: if (!layout(r)) phase = CLOSE; break;
+    case VIEW: if (!layout(r)) {
+        want_on = 0; cfg_dirty = 0; cfg_tries = 0; phase = CLOSE;
+    } break;
     case DRAW: painted = 1; phase = POLL; break;
     case HIDE: phase = CLOSE; break;
     case CLOSE: scene = 0; painted = 0; phase = UPDATE; break;
     case UPDATE: phase = POLL; break;
+    default: return 0;
     }
     return 1;
 }
@@ -89,7 +200,7 @@ static FxResult send_request(const FxServiceModule *api)
             .id = "z502_huddemo", .place = FX_Z63_MENU_PLACE_CAT_ASSIST, .order = 20,
             .control = FX_Z63_MENU2_CONTROL_CHOICE, .visible = 1, .enabled = 1,
             .title_zh = u"HUD demo", .title_en = u"HUD demo",
-            .help_zh = u"Frame and crosshair for this session", .help_en = u"Frame and crosshair for this session",
+            .help_zh = u"Frame and crosshair; saved on card", .help_en = u"Frame and crosshair; saved on card",
             .option_count = 2, .options = {u"Off", u"On"}
         };
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_REGISTER, 0, &item, sizeof item);
@@ -99,7 +210,7 @@ static FxResult send_request(const FxServiceModule *api)
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_EVENT, 0, &handle, sizeof handle);
     }
     case UPDATE: {
-        FxZ63Menu2Update update = {.handle = row, .visible = 1, .enabled = 1, .value = scene != 0,
+        FxZ63Menu2Update update = {.handle = row, .visible = 1, .enabled = 1, .value = want_on,
                                    .options = {u"Off", u"On"}};
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_UPDATE, 0, &update, sizeof update);
     }
@@ -108,6 +219,48 @@ static FxResult send_request(const FxServiceModule *api)
     case DRAW: return fx_sdk_scene_submit_global(&client, api, scene, view.width, view.height, boxes, 8);
     case HIDE: return fx_sdk_platform(&client, api, FX_BIND_CALL, scene, FX_SCENE_HIDE, 0, 0, 0);
     case CLOSE: return fx_sdk_platform(&client, api, FX_BIND_CLOSE, scene, 0, 0, 0, 0);
+    case CFG_BIND: return fx_sdk_open(&client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
+    case CFG_RD_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof req);
+        req.mode = FX_FILE_READ_ONLY;
+        z502_cfg_name(&req, HUD_CFG_NAME);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof req);
+    }
+    case CFG_RD_READ: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof req);
+        req.handle = cfg_file;
+        req.bytes = Z502_CFG_BYTES;
+        return cfg_call(api, FX_FILE_READ, &req, sizeof req);
+    }
+    case CFG_RD_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof req);
+        req.handle = cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof req);
+    }
+    case CFG_WR_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof req);
+        req.mode = FX_FILE_WRITE_TRUNCATE;
+        z502_cfg_name(&req, HUD_CFG_NAME);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof req);
+    }
+    case CFG_WRITE: {
+        Z502CfgWrite w;
+        z502_cfg_zero(&w, sizeof w);
+        w.req.handle = cfg_file;
+        w.req.bytes = Z502_CFG_BYTES;
+        z502_cfg_encode(w.record, HUD_CFG_NAME, want_on, 0u, 0u);
+        return cfg_call(api, FX_FILE_WRITE, &w, sizeof w);
+    }
+    case CFG_WR_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof req);
+        req.handle = cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof req);
+    }
     }
     return FX_STATE;
 }
@@ -122,9 +275,11 @@ int fenestra_module_entry(const FxModuleServices *base)
     if (api->event == FX_EVENT_STOP || stopping) {
         stopping = 1;
         client.pending = 0;
-        uint64_t token = scene ? scene : menu;
+        uint64_t token = scene ? scene : (cfg ? cfg : menu);
         if (!token) return fx_sdk_submit(&client, api, FX_S_EVENT, 0, 0, 0) != FX_OK;
-        if (scene) scene = 0; else menu = 0;
+        if (scene) scene = 0;
+        else if (cfg) { cfg = 0; cfg_file = 0; }
+        else menu = 0;
         return fx_sdk_platform(&client, api, FX_BIND_CLOSE, token, 0, 0, 0, 0) != FX_OK;
     }
     if (client.pending) {

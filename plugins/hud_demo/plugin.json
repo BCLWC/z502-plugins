@@ -1,8 +1,13 @@
 {
   "id": "huddemo",
   "feature": "z502.huddemo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "service": "camera.display.scene",
   "menu": "custom",
-  "maintainers": ["@BCLWC"]
+  "maintainers": [
+    "@BCLWC"
+  ],
+  "extra_services": [
+    "card.files"
+  ]
 }

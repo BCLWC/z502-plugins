@@ -3,7 +3,8 @@
 
 const Plugin plugin = {
     "z502_battery", PORT_POWER_SERVICE, u"Battery", u"Read power source and available charge",
-    PORT_POWER_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 5000u, 20
+    PORT_POWER_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 5000u, 20,
+    "BATTERY.CFG"
 };
 
 FxResult request(FxSdkClient *client, const FxServiceModule *api, uint64_t handle, uint32_t enable) {

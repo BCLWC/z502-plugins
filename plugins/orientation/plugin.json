@@ -1,1 +1,1 @@
-{"id":"orient","feature":"z502.orientation","version":"0.1.0","service":"camera.video.orientation","menu":"list"}
+{"id":"orient","feature":"z502.orientation","version":"0.1.1","service":"camera.video.orientation","menu":"list","extra_services":["card.files"]}

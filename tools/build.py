@@ -110,7 +110,7 @@ def required_capabilities(spec):
     services = required_services(spec)
     if "camera.display.scene" in services:
         required |= FX_SDK_MENU
-    if "z63.file" in services:
+    if "z63.file" in services or "card.files" in services:
         required |= FX_SDK_FILES
     return required
 

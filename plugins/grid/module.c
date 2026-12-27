@@ -3,7 +3,8 @@
 
 const Plugin plugin = {
     "z502_grid", GRID_NAME, u"Unlock grids", u"Photo and video grids for this session",
-    GRID_VERSION, FX_Z63_MENU_PLACE_CAT_ASSIST, 0u, 10
+    GRID_VERSION, FX_Z63_MENU_PLACE_CAT_ASSIST, 0u, 10,
+    "GRID.CFG"
 };
 
 FxResult request(FxSdkClient *client, const FxServiceModule *api, uint64_t handle, uint32_t enable) {

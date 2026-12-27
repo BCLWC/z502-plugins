@@ -1,19 +1,40 @@
-/* One independent state machine per WLM. Never keep pointers into a reply. */
+/* One independent state machine per WLM. Never keep pointers into a reply.
+ *
+ * Each confirmed menu choice is stored in <boot>:\FENESTRA\<plugin.cfg>
+ * through the Core "card.files" binding and restored before the row's first
+ * menu update. A missing or invalid file leaves the first-run Off default;
+ * an unavailable binding keeps the choice session-only. */
 #include "plugin.h"
 
-enum Phase { MENU, REGISTER, POLL, OPEN, APPLY, CLOSE, UPDATE };
+enum Phase {
+    MENU, REGISTER, POLL, OPEN, APPLY, CLOSE, UPDATE,
+    CFG_BIND, CFG_RD_OPEN, CFG_RD_READ, CFG_RD_CLOSE,
+    CFG_WR_OPEN, CFG_WRITE, CFG_WR_CLOSE
+};
 static struct {
     FxSdkClient client;
     enum Phase phase;
-    uint64_t menu, service, sampled;
+    uint64_t menu, service, sampled, cfg;
     uint32_t owner, generation, row, want, retries, stopping, failed;
+    uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed;
     Label label;
 } state;
+
+#ifdef Z502_LIST_MENU
+#define STATE_LIMIT choice_count
+#else
+#define STATE_LIMIT 2u
+#endif
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t command,
                           const void *data, uint32_t bytes) {
     return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.menu,
                            (FX_Z63_MENU2_VERSION << 8) | command, 0u, data, bytes);
+}
+
+static FxResult cfg_call(const FxServiceModule *api, uint32_t command,
+                         const void *data, uint32_t bytes) {
+    return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.cfg, command, 0u, data, bytes);
 }
 
 static FxResult submit(const FxServiceModule *api) {
@@ -69,6 +90,49 @@ static FxResult submit(const FxServiceModule *api) {
         return menu_call(api, FX_Z63_MENU2_UPDATE, &upd, sizeof(upd));
 #endif
     }
+    case CFG_BIND:
+        return fx_sdk_open(&state.client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
+    case CFG_RD_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.mode = FX_FILE_READ_ONLY;
+        z502_cfg_name(&req, plugin.cfg);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
+    }
+    case CFG_RD_READ: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        req.bytes = Z502_CFG_BYTES;
+        return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
+    }
+    case CFG_RD_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
+    }
+    case CFG_WR_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.mode = FX_FILE_WRITE_TRUNCATE;
+        z502_cfg_name(&req, plugin.cfg);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
+    }
+    case CFG_WRITE: {
+        Z502CfgWrite w;
+        z502_cfg_zero(&w, sizeof(w));
+        w.req.handle = state.cfg_file;
+        w.req.bytes = Z502_CFG_BYTES;
+        z502_cfg_encode(w.record, plugin.cfg, state.want, 0u, 0u);
+        return cfg_call(api, FX_FILE_WRITE, &w, sizeof(w));
+    }
+    case CFG_WR_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
+    }
     }
     return FX_STATE;
 }
@@ -77,14 +141,99 @@ static void rollback(void) {
     state.want = 0;
     state.failed = 1;
     state.phase = state.service ? CLOSE : UPDATE;
+    /* A refused selection is not a saved choice. Keep the last confirmed
+     * record so a transient failure does not erase it. An explicit Off takes
+     * the CLOSE path (or a successful APPLY with value zero), never here. */
+    state.cfg_dirty = 0u;
+    state.cfg_tries = 0u;
+}
+
+/* Boot restore finished (or was skipped): apply a saved selection or settle on Off. */
+static void restore_done(void) {
+    if (state.want) state.phase = OPEN;
+#ifdef Z502_LIST_MENU
+    else state.phase = UPDATE;
+#else
+    else state.phase = POLL;
+#endif
 }
 
 static int consume(const FxServiceReply *reply, uint64_t now) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0;
     if (state.phase == POLL && reply->result == FX_EMPTY) {
+        if (state.cfg_dirty && state.cfg && state.cfg_tries < 3u) {
+            state.cfg_failed = 0u;
+            state.phase = CFG_WR_OPEN;
+            return 1;
+        }
         if (state.service && plugin.refresh_ms && now - state.sampled >= plugin.refresh_ms)
             state.phase = APPLY;
+        return 1;
+    }
+    if (state.phase == CFG_BIND) {
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg = reply->value[0];
+            state.phase = CFG_RD_OPEN;
+        } else {
+            state.cfg = 0u;
+            state.want = 0u;
+            restore_done();
+        }
+        return 1;
+    }
+    if (state.phase == CFG_RD_OPEN) {
+        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
+            state.cfg_file = (uint32_t)reply->value[0];
+            state.phase = CFG_RD_READ;
+        } else {
+            state.want = 0u;
+            restore_done(); /* absent or unreadable: keep the default */
+        }
+        return 1;
+    }
+    if (state.phase == CFG_RD_READ) {
+        uint32_t v[3] = {0u, 0u, 0u};
+        if (reply->result == FX_OK && reply->bytes <= FX_SERVICE_BYTES &&
+            z502_cfg_decode(reply->data, reply->bytes, plugin.cfg, v) && v[0] < STATE_LIMIT)
+            state.want = v[0];
+        state.phase = CFG_RD_CLOSE;
+        return 1;
+    }
+    if (state.phase == CFG_RD_CLOSE) {
+        /* The value was already copied or rejected. A failed read-only close
+         * must not keep the plugin from offering its menu. */
+        state.cfg_file = 0u;
+        restore_done();
+        return 1;
+    }
+    if (state.phase == CFG_WR_OPEN) {
+        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
+            state.cfg_file = (uint32_t)reply->value[0];
+            state.phase = CFG_WRITE;
+        } else {
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+            state.phase = POLL;
+        }
+        return 1;
+    }
+    if (state.phase == CFG_WRITE) {
+        /* card.files reports the byte count in value[0]. A short write is a
+         * failed save even when the native call itself returned FX_OK. */
+        state.cfg_failed = (reply->result != FX_OK || reply->value[0] != Z502_CFG_BYTES) ? 1u : 0u;
+        state.phase = CFG_WR_CLOSE;
+        return 1;
+    }
+    if (state.phase == CFG_WR_CLOSE) {
+        state.cfg_file = 0u;
+        if (state.cfg_failed || reply->result != FX_OK) {
+            state.cfg_failed = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+        } else {
+            state.cfg_dirty = 0u;
+            state.cfg_tries = 0u;
+        }
+        state.phase = POLL;
         return 1;
     }
     if (reply->result != FX_OK) {
@@ -101,11 +250,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     case REGISTER:
         if (!reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
         state.row = (uint32_t)reply->value[0];
-#ifdef Z502_LIST_MENU
-        state.phase = UPDATE;
-#else
-        state.phase = POLL;
-#endif
+        state.phase = CFG_BIND;
         break;
     case POLL: {
         FxZ63Menu2Event event;
@@ -118,6 +263,8 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
 #endif
         if (event.handle != state.row || event.reserved || event.value >= limit || event.event != 1u)
             return 0;
+        state.cfg_dirty = state.cfg ? 1u : 0u;
+        state.cfg_tries = 0u;
 #ifdef Z502_LIST_MENU
         if (event.value && state.service && event.value != state.want) {
             state.want = event.value;
@@ -163,6 +310,8 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     case UPDATE:
         state.phase = POLL;
         break;
+    default:
+        break;
     }
     return 1;
 }
@@ -173,10 +322,19 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
 static FxResult stop(const FxServiceModule *api) {
     state.stopping = 1;
     state.client.pending = 0;
-    uint64_t handle = state.service ? state.service : state.menu;
+    uint64_t handle = 0;
+    if (state.service) {
+        handle = state.service;
+        state.service = 0;
+    } else if (state.cfg) {
+        handle = state.cfg;
+        state.cfg = 0;
+        state.cfg_file = 0;
+    } else if (state.menu) {
+        handle = state.menu;
+        state.menu = 0;
+    }
     if (!handle) return fx_sdk_submit(&state.client, api, FX_S_EVENT, 0, 0, 0);
-    if (state.service) state.service = 0;
-    else state.menu = 0;
     return fx_sdk_platform(&state.client, api, FX_BIND_CLOSE, handle, 0, 0, 0, 0);
 }
 

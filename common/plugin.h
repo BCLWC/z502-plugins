@@ -2,6 +2,7 @@
 #define Z502_PLUGIN_H
 #include "fenestra_sdk.h"
 #include "port_menu.h"
+#include "cfg.h"
 
 typedef struct {
     char id[FX_Z63_MENU2_ID_BYTES], service[64];
@@ -9,6 +10,7 @@ typedef struct {
     uint16_t help[FX_Z63_MENU2_HELP_UTF16];
     uint32_t version, place, refresh_ms;
     int32_t order;
+    const char *cfg; /* 8.3 settings file under A:\\FENESTRA\\ */
 } Plugin;
 
 typedef uint16_t Label[FX_Z63_MENU2_OPTION_UTF16];

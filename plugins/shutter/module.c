@@ -4,7 +4,7 @@
 const Plugin plugin = {
     "z502_shutter", FX_Z63_WAV_SHUTTER_BINDING, u"Shutter sound",
     u"SHUT1-8.WAV; volume entry cycles 1-5.",
-    WAVS_VERSION, FX_Z63_MENU_PLACE_CAT_PHOTO, 0u, 20
+    WAVS_VERSION, FX_Z63_MENU_PLACE_CAT_PHOTO, 0u, 20, "SHUTTR.CFG"
 };
 
 /* Menu text. The Port localizes the row title/help; list chunks carry one label set for every UI

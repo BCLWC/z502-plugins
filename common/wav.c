@@ -46,7 +46,9 @@ enum Phase {
     PH_FILE_BIND, PH_FILE_OPEN, PH_FILE_READ, PH_FILE_CLOSE, PH_FILE_UNBIND,
     PH_SRV_OPEN, PH_SRV_PUBLISH, PH_SRV_QUERY, PH_SRV_PREVIEW, PH_SRV_CLEAR, PH_SRV_CLOSE,
     PH_VOL_SET, PH_VOL_GET, PH_VOL_ROLLBACK, PH_VOL_PREVIEW,
-    PH_SILENT_SET, PH_SILENT_GET, PH_SILENT_PREVIEW, PH_UPDATE_SILENT
+    PH_SILENT_SET, PH_SILENT_GET, PH_SILENT_PREVIEW, PH_UPDATE_SILENT,
+    PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
+    PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE
 };
 
 enum VolumeJob { VOL_NONE, VOL_PUBLISH, VOL_UI };
@@ -80,8 +82,10 @@ _Static_assert(sizeof(default_names) / sizeof(default_names[0]) == WAV_MAX_FILES
 static struct {
     FxSdkClient client;
     enum Phase phase;
-    uint64_t menu, file, service;
+    uint64_t menu, file, service, cfg;
     uint32_t owner, generation, row, silent_row, want, load_target, retries, stopping, failed, truncated;
+    uint32_t cfg_file, cfg_dirty, cfg_tries, cfg_failed, restoring, restore_silent, have_restore;
+    uint32_t restore_v[3];
     uint32_t active, file_count, volume, volume_candidate, volume_failed;
     uint32_t silent_sound, silent_candidate, silent_failed, open_for_silent, close_for_silent;
     enum VolumeJob volume_job;
@@ -429,7 +433,43 @@ static void load_failed(void) {
     state.want = 0u;
     state.active = 0u;
     state.volume_failed = 0u;
+    state.restoring = 0u;
+    state.restore_silent = 0u;
+    /* A refused, missing or malformed sound is not a confirmed choice.
+     * Keep the last saved record rather than overwriting it with Off. */
+    state.cfg_dirty = 0u;
+    state.cfg_tries = 0u;
     state.phase = state.service ? PH_SRV_CLEAR : PH_UPDATE;
+}
+
+static FxResult cfg_call(const FxServiceModule *api, uint32_t command,
+                         const void *data, uint32_t bytes) {
+    return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.cfg, command, 0u, data, bytes);
+}
+
+/* Apply the saved sound slot, volume and silent-mode choice after the playlist is known. */
+static void wav_restore_apply(void) {
+    const uint32_t active = state.restore_v[0];
+    state.volume = state.restore_v[1];
+    state.restoring = 1u;
+    state.restore_silent = state.restore_v[2] ? 1u : 0u;
+    if (active && active <= state.file_count) {
+        state.want = active;
+        state.load_target = active;
+        state.short_file = 0u;
+        state.failed = 0u;
+        wav_reset(&state.wav);
+        state.phase = PH_FILE_BIND;
+    } else if (state.restore_silent) {
+        state.silent_candidate = 1u;
+        state.silent_failed = 0u;
+        /* Paint the restored custom-sound/volume row first, then enable the
+         * independent E-shutter row. PH_UPDATE consumes restore_silent. */
+        state.phase = PH_UPDATE;
+    } else {
+        state.restoring = 0u;
+        state.phase = PH_UPDATE;
+    }
 }
 
 static FxResult submit(const FxServiceModule *api) {
@@ -613,6 +653,49 @@ static FxResult submit(const FxServiceModule *api) {
         copy_bytes(upd.options[1], wav_silent_on, sizeof(upd.options[1]));
         return menu_call(api, FX_Z63_MENU2_UPDATE, &upd, sizeof(upd));
     }
+    case PH_CFG_BIND:
+        return fx_sdk_open(&state.client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
+    case PH_CFG_RD_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.mode = FX_FILE_READ_ONLY;
+        z502_cfg_name(&req, plugin.cfg);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
+    }
+    case PH_CFG_RD_READ: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        req.bytes = Z502_CFG_BYTES;
+        return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
+    }
+    case PH_CFG_RD_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
+    }
+    case PH_CFG_WR_OPEN: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.mode = FX_FILE_WRITE_TRUNCATE;
+        z502_cfg_name(&req, plugin.cfg);
+        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
+    }
+    case PH_CFG_WRITE: {
+        Z502CfgWrite w;
+        z502_cfg_zero(&w, sizeof(w));
+        w.req.handle = state.cfg_file;
+        w.req.bytes = Z502_CFG_BYTES;
+        z502_cfg_encode(w.record, plugin.cfg, state.active, state.volume, state.silent_sound);
+        return cfg_call(api, FX_FILE_WRITE, &w, sizeof(w));
+    }
+    case PH_CFG_WR_CLOSE: {
+        FxFileRequest req;
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
+    }
     }
     return FX_STATE;
 }
@@ -632,6 +715,8 @@ static int silent_reply_valid(const FxServiceReply *reply, uint32_t enabled) {
 }
 
 static void silent_failed_finish(void) {
+    state.restoring = 0u;
+    state.restore_silent = 0u;
     state.silent_failed = 1u;
     if (!state.active && !state.silent_sound && state.service) {
         state.close_for_silent = 1u;
@@ -645,6 +730,72 @@ static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
     switch (state.phase) {
+    case PH_CFG_BIND:
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg = reply->value[0];
+            state.phase = PH_CFG_RD_OPEN;
+        } else {
+            state.cfg = 0u;
+            state.phase = PH_UPDATE;
+        }
+        return 1;
+    case PH_CFG_RD_OPEN:
+        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
+            state.cfg_file = (uint32_t)reply->value[0];
+            state.phase = PH_CFG_RD_READ;
+        } else {
+            state.phase = PH_UPDATE; /* absent or unreadable: start Off */
+        }
+        return 1;
+    case PH_CFG_RD_READ: {
+        uint32_t v[3] = {0u, 0u, 0u};
+        if (reply->result == FX_OK && reply->bytes <= FX_SERVICE_BYTES &&
+            z502_cfg_decode(reply->data, reply->bytes, plugin.cfg, v) &&
+            v[0] <= WAV_MAX_FILES && v[1] >= 1u && v[1] <= FX_Z502_WAV_VOLUME_MAX &&
+            v[2] <= 1u) {
+            state.restore_v[0] = v[0];
+            state.restore_v[1] = v[1];
+            state.restore_v[2] = v[2];
+            state.have_restore = 1u;
+        }
+        state.phase = PH_CFG_RD_CLOSE;
+        return 1;
+    }
+    case PH_CFG_RD_CLOSE:
+        /* Read and validation are complete. A rejected read-only close is
+         * not allowed to suppress the menu or discard a checksummed value. */
+        state.cfg_file = 0u;
+        if (state.have_restore) {
+            state.have_restore = 0u;
+            wav_restore_apply();
+        } else {
+            state.phase = PH_UPDATE;
+        }
+        return 1;
+    case PH_CFG_WR_OPEN:
+        if (reply->result == FX_OK && reply->value[0] && reply->value[0] <= UINT32_MAX) {
+            state.cfg_file = (uint32_t)reply->value[0];
+            state.phase = PH_CFG_WRITE;
+        } else {
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+            state.phase = PH_POLL;
+        }
+        return 1;
+    case PH_CFG_WRITE:
+        state.cfg_failed = (reply->result != FX_OK || reply->value[0] != Z502_CFG_BYTES) ? 1u : 0u;
+        state.phase = PH_CFG_WR_CLOSE;
+        return 1;
+    case PH_CFG_WR_CLOSE:
+        state.cfg_file = 0u;
+        if (state.cfg_failed || reply->result != FX_OK) {
+            state.cfg_failed = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+        } else {
+            state.cfg_dirty = 0u;
+            state.cfg_tries = 0u;
+        }
+        state.phase = PH_POLL;
+        return 1;
     case PH_MENU:
         if (reply->result != FX_OK || !reply->value[0]) return 0;
         state.menu = reply->value[0];
@@ -668,7 +819,7 @@ static int consume(const FxServiceReply *reply) {
         if (reply->result != FX_OK || !reply->value[0]) {
             default_playlist();
             state.file = 0u;
-            state.phase = PH_UPDATE;
+            state.phase = PH_CFG_BIND;
             return 1;
         }
         state.file = reply->value[0];
@@ -714,14 +865,31 @@ static int consume(const FxServiceReply *reply) {
         state.file = 0u;
         state.file_handle = 0u;
         finish_playlist();
-        state.phase = PH_UPDATE;
+        state.phase = PH_CFG_BIND;
         return 1;
     case PH_UPDATE:
         if (reply->result != FX_OK) return 0;
-        state.phase = PH_POLL;
+        if (state.restore_silent) {
+            state.restore_silent = 0u;
+            state.silent_candidate = 1u;
+            state.silent_failed = 0u;
+            if (state.service) {
+                state.phase = PH_SILENT_SET;
+            } else {
+                state.open_for_silent = 1u;
+                state.phase = PH_SRV_OPEN;
+            }
+        } else {
+            state.phase = PH_POLL;
+        }
         return 1;
     case PH_POLL: {
         if (reply->result == FX_EMPTY) {
+            if (state.cfg_dirty && state.cfg && state.cfg_tries < 3u) {
+                state.cfg_failed = 0u;
+                state.phase = PH_CFG_WR_OPEN;
+                return 1;
+            }
             state.phase = PH_POLL_SILENT;
             return 1;
         }
@@ -742,6 +910,8 @@ static int consume(const FxServiceReply *reply) {
                 state.phase = PH_VOL_SET;
             } else {
                 state.volume = state.volume_candidate;
+                state.cfg_dirty = state.cfg ? 1u : 0u;
+                state.cfg_tries = 0u;
                 state.phase = PH_UPDATE;
             }
             return 1;
@@ -752,6 +922,8 @@ static int consume(const FxServiceReply *reply) {
             state.want = 0u;
             state.active = 0u;
             state.failed = 0u;
+            state.cfg_dirty = state.cfg ? 1u : 0u;
+            state.cfg_tries = 0u;
             state.phase = state.service ? PH_SRV_CLEAR : PH_UPDATE;
             return 1;
         }
@@ -787,6 +959,8 @@ static int consume(const FxServiceReply *reply) {
             state.phase = PH_SRV_OPEN;
         } else {
             state.silent_sound = 0u;
+            state.cfg_dirty = state.cfg && !state.restoring ? 1u : state.cfg_dirty;
+            state.cfg_tries = 0u;
             state.phase = PH_UPDATE_SILENT;
         }
         return 1;
@@ -887,10 +1061,21 @@ static int consume(const FxServiceReply *reply) {
     }
     case PH_SRV_PREVIEW:
         /* The sound is active already; a Port that cannot audition does not undo the choice. */
+        if (!state.restoring && state.cfg) {
+            state.cfg_dirty = 1u;
+            state.cfg_tries = 0u;
+        }
         state.want = state.load_target;
         state.active = state.load_target;
         state.failed = 0u;
-        state.phase = PH_UPDATE;
+        if (state.restore_silent) {
+            /* The main list must show the restored slot before PH_UPDATE
+             * enables the independent silent-mode row. */
+            state.phase = PH_UPDATE;
+        } else {
+            state.restoring = 0u;
+            state.phase = PH_UPDATE;
+        }
         return 1;
     case PH_SRV_CLEAR:
         state.phase = (state.service && !state.silent_sound) ? PH_SRV_CLOSE : PH_UPDATE;
@@ -916,6 +1101,8 @@ static int consume(const FxServiceReply *reply) {
         if (volume_reply_valid(reply, state.volume_candidate)) {
             if (state.volume_job == VOL_UI) {
                 state.volume = state.volume_candidate;
+                state.cfg_dirty = state.cfg ? 1u : 0u;
+                state.cfg_tries = 0u;
                 state.phase = PH_VOL_PREVIEW;
             } else {
                 state.phase = PH_SRV_PUBLISH;
@@ -953,6 +1140,11 @@ static int consume(const FxServiceReply *reply) {
             return 1;
         }
         state.silent_sound = state.silent_candidate;
+        if (!state.restoring && state.cfg) {
+            state.cfg_dirty = 1u;
+            state.cfg_tries = 0u;
+        }
+        state.restoring = 0u;
         if (state.silent_sound) {
             state.phase = PH_SILENT_PREVIEW;
         } else if (!state.active && state.service) {
@@ -986,6 +1178,10 @@ static FxResult stop(const FxServiceModule *api) {
     } else if (state.file) {
         handle = state.file;
         state.file = 0u;
+    } else if (state.cfg) {
+        handle = state.cfg;
+        state.cfg = 0u;
+        state.cfg_file = 0u;
     } else if (state.menu) {
         handle = state.menu;
         state.menu = 0u;

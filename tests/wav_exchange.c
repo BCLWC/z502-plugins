@@ -8,7 +8,8 @@
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
 static FxServiceModule api;
-enum { MENU_TOKEN = 51, ROW = 7, SILENT_ROW = 8, FILE_TOKEN = 61, SERVICE_TOKEN = 89, FD = 3 };
+enum { MENU_TOKEN = 51, ROW = 7, SILENT_ROW = 8, FILE_TOKEN = 61, CFG_TOKEN = 77,
+       SERVICE_TOKEN = 89, FD = 3, CFG_FD = 5 };
 #define MENU_OP(op) ((FX_Z63_MENU2_VERSION << 8) | FX_Z63_MENU2_##op)
 #define Q ex.request
 #define WAV_CHUNK 768u
@@ -150,6 +151,11 @@ static uint32_t volume_get_wrong; /* reply with another level once while 1 */
 static uint32_t service_silent_sound, silent_sets, silent_gets, silent_updates;
 static uint32_t last_silent_val = 99u, last_silent_failed;
 static uint32_t srv_silent_rc = FX_OK, silent_get_wrong;
+/* Synthetic card.files record for <boot>:\FENESTRA\SHUTTR.CFG. */
+static uint8_t cfg_data[Z502_CFG_BYTES];
+static uint32_t cfg_len, cfg_writes, cfg_opens, cfg_closes;
+static int cfg_no_bind, cfg_open;
+static uint32_t cfg_fail_open, cfg_fail_write, cfg_fail_close, cfg_short_write, cfg_read_close_fail;
 /* What the mock QUERY reports for an active sound; a test may change one field to model a mismatch. */
 static uint32_t q_configured = 1u, q_allowed = 1u, q_selected = 1u, q_active = 1u;
 static uint32_t q_reason = WAVS_READY, q_play = WAVS_AT_ONCE, q_bytes = (uint32_t)sizeof(WavsStatus);
@@ -171,7 +177,80 @@ static int pick_path(const FxFileRequest *req) {
     return 0;
 }
 
+static void serve_cfg_call(void) {
+    assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN);
+    FxFileRequest req;
+    if (Q.arg[2] == FX_FILE_OPEN || Q.arg[2] == FX_FILE_READ || Q.arg[2] == FX_FILE_CLOSE)
+        assert(Q.bytes == sizeof(req));
+    if (Q.arg[2] == FX_FILE_OPEN) {
+        memcpy(&req, Q.data, sizeof(req));
+        assert(!req.handle && !req.bytes && !strcmp(req.name, "SHUTTR.CFG"));
+        assert(req.mode == FX_FILE_READ_ONLY || req.mode == FX_FILE_WRITE_TRUNCATE);
+        ++cfg_opens;
+        if (req.mode == FX_FILE_READ_ONLY) {
+            if (!cfg_len) response(FX_EMPTY, 0, 0, 0);
+            else { cfg_open = 1; response(FX_OK, CFG_FD, 0, 0); }
+        } else if (cfg_fail_open) {
+            --cfg_fail_open;
+            response(FX_IO, 0, 0, 0);
+        } else {
+            /* Real truncate-mode open removes the old record before the write. */
+            cfg_len = 0u;
+            cfg_open = 1;
+            response(FX_OK, CFG_FD, 0, 0);
+        }
+        step();
+        return;
+    }
+    if (Q.arg[2] == FX_FILE_READ) {
+        memcpy(&req, Q.data, sizeof(req));
+        assert(cfg_open && req.handle == CFG_FD && req.bytes == Z502_CFG_BYTES);
+        uint32_t n = cfg_len < Z502_CFG_BYTES ? cfg_len : Z502_CFG_BYTES;
+        response(FX_OK, 0, cfg_data, n);
+        step();
+        return;
+    }
+    if (Q.arg[2] == FX_FILE_WRITE) {
+        assert(cfg_open && Q.bytes == sizeof(Z502CfgWrite));
+        Z502CfgWrite w;
+        memcpy(&w, Q.data, sizeof(w));
+        assert(w.req.handle == CFG_FD && w.req.bytes == Z502_CFG_BYTES);
+        if (cfg_fail_write) {
+            --cfg_fail_write;
+            response(FX_IO, 0, 0, 0);
+        } else if (cfg_short_write) {
+            --cfg_short_write;
+            memcpy(cfg_data, w.record, Z502_CFG_BYTES - 1u);
+            cfg_len = Z502_CFG_BYTES - 1u;
+            response(FX_OK, Z502_CFG_BYTES - 1u, 0, 0);
+        } else {
+            memcpy(cfg_data, w.record, Z502_CFG_BYTES);
+            cfg_len = Z502_CFG_BYTES;
+            ++cfg_writes;
+            response(FX_OK, Z502_CFG_BYTES, 0, 0);
+        }
+        step();
+        return;
+    }
+    if (Q.arg[2] == FX_FILE_CLOSE) {
+        memcpy(&req, Q.data, sizeof(req));
+        assert(cfg_open && req.handle == CFG_FD);
+        cfg_open = 0;
+        ++cfg_closes;
+        response(cfg_read_close_fail || cfg_fail_close ? FX_IO : FX_OK, 0, 0, 0);
+        if (cfg_fail_close) --cfg_fail_close;
+        cfg_read_close_fail = 0;
+        step();
+        return;
+    }
+    assert(0);
+}
+
 static void serve_one(void) {
+    if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == CFG_TOKEN) {
+        serve_cfg_call();
+        return;
+    }
     if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == MENU_TOKEN && Q.arg[2] == MENU_OP(REGISTER)) {
         FxZ63Menu2Row row;
         assert(Q.bytes == sizeof(row));
@@ -245,6 +324,9 @@ static void serve_one(void) {
             assert(Q.arg[1] == 1u);
             if (busy_bind) { --busy_bind; response(FX_BUSY, 0, 0, 0); }
             else response(FX_OK, FILE_TOKEN, 0, 0);
+        } else if (!strcmp((const char *)Q.data, Z502_CFG_BINDING)) {
+            assert(Q.arg[1] == Z502_CFG_VERSION);
+            response(cfg_no_bind ? FX_CAPABILITY : FX_OK, cfg_no_bind ? 0 : CFG_TOKEN, 0, 0);
         } else {
             assert(!strcmp((const char *)Q.data, FX_Z63_WAV_SHUTTER_BINDING));
             assert(Q.arg[1] == WAVS_VERSION);
@@ -255,6 +337,7 @@ static void serve_one(void) {
     }
     if (Q.arg[0] == FX_BIND_CLOSE) {
         if (Q.arg[1] == SERVICE_TOKEN) ++service_closes;
+        if (Q.arg[1] == CFG_TOKEN) ++cfg_closes;
         if (Q.arg[1] == FILE_TOKEN) {
             if (file_purpose == FILE_MANIFEST) ++manifest_unbinds;
             else ++file_unbinds;
@@ -486,6 +569,14 @@ static void poll_expect(void) {
     assert(h.handle == ROW && !h.reserved);
 }
 
+/* Let one idle menu round finish, including any pending saved-settings write. */
+static void settle(void) {
+    poll_expect();
+    response(FX_EMPTY, 0, 0, 0);
+    step();
+    serve_idle();
+}
+
 static void toggle_silent(uint32_t value) {
     poll_expect();
     response(FX_EMPTY, 0, 0, 0);
@@ -499,6 +590,7 @@ static void toggle_silent(uint32_t value) {
     response(FX_OK, 0, &event, sizeof(event));
     step();
     serve_idle();
+    settle();
 }
 
 static void begin_choose(uint32_t value) {
@@ -511,6 +603,7 @@ static void begin_choose(uint32_t value) {
 static void choose(uint32_t value) {
     begin_choose(value);
     serve_idle();
+    settle();
 }
 
 /* Checks that the published PCM equals the linear-integer conversion of the given input. */
@@ -615,6 +708,48 @@ int main(int argc, char **argv) {
         manifest_lines(bad, 1u);
     }
 
+    /* Synthetic files are ready before boot so restored choices can publish. */
+    int16_t s1[2 * 32], s2[2 * 240], s3[120];
+    for (uint32_t i = 0; i < 32u; ++i) {
+        s1[2u * i] = (int16_t)((int32_t)i * 900 - 13000);
+        s1[2u * i + 1u] = (int16_t)(12000 - (int32_t)i * 500);
+    }
+    for (uint32_t i = 0; i < 240u; ++i) {
+        s2[2u * i] = (int16_t)((int32_t)i * 3 - 300);
+        s2[2u * i + 1u] = (int16_t)(300 - (int32_t)i * 2);
+    }
+    for (uint32_t i = 0; i < 120u; ++i) s3[i] = (int16_t)((int32_t)i * 200 - 10000);
+    wav_len[1] = make_wav(wav_file[1], 24000u, 2u, s1, 32u);
+    wav_len[2] = make_wav(wav_file[2], 48000u, 2u, s2, 240u);
+    wav_len[3] = make_wav(wav_file[3], 48000u, 1u, s3, 120u);
+
+    const int restore_active = !strcmp(test, "restore_active") ||
+        !strcmp(test, "restore_with_silent") || !strcmp(test, "restore_failure_keeps") ||
+        !strcmp(test, "cfg_read_close_error");
+    const int restore_silent = !strcmp(test, "restore_with_silent") ||
+        !strcmp(test, "restore_silent_only");
+    if (restore_active || restore_silent) {
+        uint32_t slot = restore_active ? 2u : 0u;
+        z502_cfg_encode(cfg_data, "SHUTTR.CFG", slot, 4u, restore_silent ? 1u : 0u);
+        cfg_len = Z502_CFG_BYTES;
+        if (!strcmp(test, "cfg_read_close_error")) cfg_read_close_fail = 1;
+    } else if (!strcmp(test, "cfg_corrupt")) {
+        for (uint32_t i = 0; i < Z502_CFG_BYTES; ++i) cfg_data[i] = (uint8_t)(0x5au ^ i);
+        cfg_len = Z502_CFG_BYTES;
+    } else if (!strcmp(test, "cfg_short")) {
+        z502_cfg_encode(cfg_data, "SHUTTR.CFG", 2u, 4u, 0u);
+        cfg_len = Z502_CFG_BYTES - 1u;
+    } else if (!strcmp(test, "cfg_bad_value")) {
+        /* Correct checksum, but volume 9 and a non-boolean silent flag are invalid for format 1. */
+        z502_cfg_encode(cfg_data, "SHUTTR.CFG", 2u, 9u, 7u);
+        cfg_len = Z502_CFG_BYTES;
+    } else if (!strcmp(test, "cfg_no_bind")) {
+        cfg_no_bind = 1;
+    } else if (!strcmp(test, "cfg_write_open")) cfg_fail_open = 1u;
+    else if (!strcmp(test, "cfg_write_short")) cfg_short_write = 1u;
+    else if (!strcmp(test, "cfg_write_io")) cfg_fail_write = 1u;
+    else if (!strcmp(test, "cfg_write_close")) cfg_fail_close = 1u;
+
     /* Menu open, register and the initial Off list. */
     step();
     expect(FX_BIND_OPEN, 1, 0);
@@ -641,10 +776,90 @@ int main(int argc, char **argv) {
     step();
     serve_idle();
     poll_expect();
-    assert(last_selected == 0u && !last_off_failed && !strcmp(last_off, "Off") && list_updates == 1u);
-    assert(last_volume == 5u && manifest_opens == (manifest_len && !long_manifest_missing ? 1u : 2u) &&
+    assert(last_selected == (restore_active ? 2u : 0u));
+    assert(!last_off_failed && !strcmp(last_off, "Off") && list_updates == 1u);
+    assert(last_volume == (restore_active || restore_silent ? 4u : 5u));
+    assert((manifest_len && !long_manifest_missing ? 1u : 2u) == manifest_opens &&
            manifest_unbinds == 1u);
     api.time_ms = 60000;
+
+    if (restore_active || restore_silent) {
+        if (restore_active) {
+            assert(publishes == 1u && queries == 1u && file_opens == 1u && file_closes == 1u &&
+                   file_unbinds == 1u);
+            expect_pcm(48000u, 2u, s2, 240u);
+        } else assert(publishes == 0u && queries == 0u);
+        if (restore_silent) {
+            assert(service_silent_sound == 1u && silent_sets == 1u && silent_gets == 1u);
+            assert(last_silent_val == 1u && !last_silent_failed && silent_updates == 1u);
+            assert(previews == (restore_active ? 2u : 1u));
+        } else assert(previews == (restore_active ? 1u : 0u) && service_silent_sound == 0u);
+        assert(cfg_writes == 0u && cfg_len == Z502_CFG_BYTES);
+        uint32_t v[3];
+        assert(z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v));
+        if (!strcmp(test, "restore_failure_keeps")) {
+            choose(4u); /* missing WAV: this attempt fails and must not erase the good record */
+            assert(last_selected == 0u && last_off_failed && clears == 1u && service_closes == 1u);
+            assert(cfg_writes == 0u && z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+                   v[0] == 2u && v[1] == 4u && v[2] == 0u);
+        }
+        return 0;
+    }
+    if (!strcmp(test, "cfg_corrupt") || !strcmp(test, "cfg_short") ||
+        !strcmp(test, "cfg_bad_value")) {
+        assert(publishes == 0u && previews == 0u && cfg_writes == 0u);
+        return 0;
+    }
+    if (!strcmp(test, "cfg_no_bind")) {
+        choose(2u); /* session still works when the persistence binding is refused */
+        assert(last_selected == 2u && publishes == 1u && previews == 1u);
+        assert(cfg_writes == 0u && cfg_len == 0u && cfg_opens == 0u);
+        return 0;
+    }
+    if (!strcmp(test, "cfg_failure_not_saved")) {
+        choose(4u); /* missing WAV: no confirmed choice, so no record appears */
+        assert(last_selected == 0u && last_off_failed && cfg_writes == 0u && cfg_len == 0u);
+        return 0;
+    }
+    if (!strncmp(test, "cfg_write_", 10)) {
+        choose(1u); /* the first automatic save attempt consumes the injected fault */
+        if (!strcmp(test, "cfg_write_close")) {
+            assert(cfg_writes == 1u && cfg_len == Z502_CFG_BYTES);
+        } else {
+            assert(cfg_writes == 0u && cfg_len < Z502_CFG_BYTES);
+            uint32_t v[3];
+            assert(!z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v));
+        }
+        settle(); /* only FX_OK + full byte count + successful CLOSE is committed */
+        uint32_t v[3];
+        assert(cfg_writes == (!strcmp(test, "cfg_write_close") ? 2u : 1u));
+        assert(cfg_len == Z502_CFG_BYTES && z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v));
+        assert(v[0] == 1u && v[1] == 5u && v[2] == 0u && last_selected == 1u);
+        return 0;
+    }
+    if (!strcmp(test, "cfg_persist")) {
+        uint32_t v[3];
+        choose(2u); /* slot and default volume */
+        assert(cfg_writes == 1u && z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+               v[0] == 2u && v[1] == 5u && v[2] == 0u);
+        choose(9u); /* live volume 5 -> 1 */
+        assert(cfg_writes == 2u && last_volume == 1u &&
+               z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+               v[0] == 2u && v[1] == 1u && v[2] == 0u);
+        toggle_silent(1u); /* independent E-shutter row while custom sound stays active */
+        assert(cfg_writes == 3u && service_silent_sound == 1u &&
+               z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+               v[0] == 2u && v[1] == 1u && v[2] == 1u);
+        choose(0u); /* Off clears the WAV but remembers volume and E-shutter preference */
+        assert(cfg_writes == 4u && service_silent_sound == 1u &&
+               z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+               v[0] == 0u && v[1] == 1u && v[2] == 1u);
+        toggle_silent(0u);
+        assert(cfg_writes == 5u && service_silent_sound == 0u && service_closes >= 1u &&
+               z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v) &&
+               v[0] == 0u && v[1] == 1u && v[2] == 0u);
+        return 0;
+    }
 
     if (!strcmp(test, "stale")) {
         response(FX_EMPTY, 0, 0, 0);
@@ -659,22 +874,6 @@ int main(int argc, char **argv) {
         assert(fenestra_module_entry(&api.base) != 0);
         return 0;
     }
-
-    /* Synthetic files: SHUT1 24 kHz stereo 32 frames, SHUT2 48 kHz stereo 240 frames,
-     * SHUT3 48 kHz mono 120 frames, SHUT4 missing. */
-    int16_t s1[2 * 32], s2[2 * 240], s3[120];
-    for (uint32_t i = 0; i < 32u; ++i) {
-        s1[2u * i] = (int16_t)((int32_t)i * 900 - 13000);
-        s1[2u * i + 1u] = (int16_t)(12000 - (int32_t)i * 500);
-    }
-    for (uint32_t i = 0; i < 240u; ++i) {
-        s2[2u * i] = (int16_t)((int32_t)i * 3 - 300);
-        s2[2u * i + 1u] = (int16_t)(300 - (int32_t)i * 2);
-    }
-    for (uint32_t i = 0; i < 120u; ++i) s3[i] = (int16_t)((int32_t)i * 200 - 10000);
-    wav_len[1] = make_wav(wav_file[1], 24000u, 2u, s1, 32u);
-    wav_len[2] = make_wav(wav_file[2], 48000u, 2u, s2, 240u);
-    wav_len[3] = make_wav(wav_file[3], 48000u, 1u, s3, 120u);
 
     if (!strcmp(test, "short_dir")) {
         assert(manifest_opens == 2u && manifest_reads >= 2u && manifest_closes == 1u &&
@@ -1082,6 +1281,8 @@ int main(int argc, char **argv) {
         expect(FX_BIND_CLOSE, SERVICE_TOKEN, 0);
         step();
         expect(FX_BIND_CLOSE, FILE_TOKEN, 0);
+        step();
+        expect(FX_BIND_CLOSE, CFG_TOKEN, 0);
         step();
         expect(FX_BIND_CLOSE, MENU_TOKEN, 0);
         step_any();
