@@ -84,7 +84,7 @@
       "name": "shutter",
       "id": "shuttr",
       "feature": "z502.shutter",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "menu": "wav",
       "required_services": [
         "z63.menu",

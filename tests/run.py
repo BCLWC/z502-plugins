@@ -202,7 +202,7 @@ WAV_CASES = ("cycle", "busy", "bad_wav", "bad_data", "rates", "truncated", "over
              "publish_refused", "query_mismatch", "query_refused", "preview_refused", "invalid_event",
              "stale", "stopping", "bad_api", "retry_limit", "close_error", "eight", "volume",
              "manifest", "manifest_bad_name", "manifest_duplicate", "manifest_nine", "manifest_too_long",
-             "short_dir")
+             "short_dir", "silent_sound")
 for directory in directories:
     descriptor = json.loads((directory / "plugin.json").read_bytes())
     if descriptor.get("menu") != "custom":

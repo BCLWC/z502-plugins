@@ -8,7 +8,7 @@
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
 static FxServiceModule api;
-enum { MENU_TOKEN = 51, ROW = 7, FILE_TOKEN = 61, SERVICE_TOKEN = 89, FD = 3 };
+enum { MENU_TOKEN = 51, ROW = 7, SILENT_ROW = 8, FILE_TOKEN = 61, SERVICE_TOKEN = 89, FD = 3 };
 #define MENU_OP(op) ((FX_Z63_MENU2_VERSION << 8) | FX_Z63_MENU2_##op)
 #define Q ex.request
 #define WAV_CHUNK 768u
@@ -147,6 +147,9 @@ static uint32_t srv_volume_rc = FX_OK;
 static uint32_t busy_bind, busy_publish, busy_query, busy_preview, busy_volume; /* reply FX_BUSY this many times */
 static uint32_t service_volume = FX_Z502_WAV_VOLUME_DEFAULT, volume_sets, volume_gets;
 static uint32_t volume_get_wrong; /* reply with another level once while 1 */
+static uint32_t service_silent_sound, silent_sets, silent_gets, silent_updates;
+static uint32_t last_silent_val = 99u, last_silent_failed;
+static uint32_t srv_silent_rc = FX_OK, silent_get_wrong;
 /* What the mock QUERY reports for an active sound; a test may change one field to model a mismatch. */
 static uint32_t q_configured = 1u, q_allowed = 1u, q_selected = 1u, q_active = 1u;
 static uint32_t q_reason = WAVS_READY, q_play = WAVS_AT_ONCE, q_bytes = (uint32_t)sizeof(WavsStatus);
@@ -169,6 +172,31 @@ static int pick_path(const FxFileRequest *req) {
 }
 
 static void serve_one(void) {
+    if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == MENU_TOKEN && Q.arg[2] == MENU_OP(REGISTER)) {
+        FxZ63Menu2Row row;
+        assert(Q.bytes == sizeof(row));
+        memcpy(&row, Q.data, sizeof(row));
+        assert(!strcmp(row.id, "z502_eshut") && row.control == FX_Z63_MENU2_CONTROL_CHOICE &&
+               row.option_count == 2u && row.place == FX_Z63_MENU_PLACE_CAT_PHOTO);
+        response(FX_OK, SILENT_ROW, 0, 0);
+        step();
+        return;
+    }
+    if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == MENU_TOKEN && Q.arg[2] == MENU_OP(UPDATE)) {
+        FxZ63Menu2Update upd;
+        assert(Q.bytes == sizeof(upd));
+        memcpy(&upd, Q.data, sizeof(upd));
+        assert(upd.handle == SILENT_ROW && upd.visible && upd.enabled && upd.value <= 1u && !upd.reserved);
+        static const uint16_t s_off[] = u"关", s_retry[] = u"关（重试）", s_on[] = u"开";
+        last_silent_val = upd.value;
+        last_silent_failed = u16_eq(upd.options[0], s_retry, FX_Z63_MENU2_OPTION_UTF16) ? 1u : 0u;
+        assert(last_silent_failed || u16_eq(upd.options[0], s_off, FX_Z63_MENU2_OPTION_UTF16));
+        assert(u16_eq(upd.options[1], s_on, FX_Z63_MENU2_OPTION_UTF16));
+        ++silent_updates;
+        response(FX_OK, 0, 0, 0);
+        step();
+        return;
+    }
     if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == MENU_TOKEN && Q.arg[2] == MENU_OP(LIST_SET)) {
         FxZ63Menu2ListChunk chunk;
         assert(Q.bytes == sizeof(chunk));
@@ -398,6 +426,27 @@ static void serve_one(void) {
                 ++previews;
                 response(srv_preview_rc, 0, 0, 0);
             }
+        } else if (Q.arg[2] == FX_Z63_WAV_OP_SILENT_SOUND_SET) {
+            FxZ502WavSilentSound cfg;
+            assert(Q.bytes == sizeof(cfg));
+            memcpy(&cfg, Q.data, sizeof(cfg));
+            assert(cfg.enabled <= 1u && !cfg.reserved);
+            if (srv_silent_rc != FX_OK) {
+                response(srv_silent_rc, 0, 0, 0);
+            } else {
+                service_silent_sound = cfg.enabled;
+                ++silent_sets;
+                response(FX_OK, 0, &cfg, sizeof(cfg));
+            }
+        } else if (Q.arg[2] == FX_Z63_WAV_OP_SILENT_SOUND_GET) {
+            assert(Q.bytes == 0);
+            ++silent_gets;
+            FxZ502WavSilentSound cfg = {service_silent_sound, 0u};
+            if (silent_get_wrong) {
+                --silent_get_wrong;
+                cfg.enabled ^= 1u;
+            }
+            response(FX_OK, 0, &cfg, sizeof(cfg));
         } else if (Q.arg[2] == FX_Z63_WAV_OP_CLEAR) {
             assert(Q.bytes == 0);
             assert(!pending_query && !pending_preview);
@@ -414,7 +463,16 @@ static void serve_one(void) {
 
 static void serve_idle(void) {
     for (unsigned guard = 0; guard < 2000u; ++guard) {
-        if (is_poll()) return;
+        if (is_poll()) {
+            FxZ63MenuHandle h;
+            assert(Q.bytes == sizeof(h));
+            memcpy(&h, Q.data, sizeof(h));
+            if (h.handle == ROW) return;
+            assert(h.handle == SILENT_ROW && !h.reserved);
+            response(FX_EMPTY, 0, 0, 0);
+            step();
+            continue;
+        }
         serve_one();
     }
     assert(0);
@@ -426,6 +484,21 @@ static void poll_expect(void) {
     assert(Q.bytes == sizeof(h));
     memcpy(&h, Q.data, sizeof(h));
     assert(h.handle == ROW && !h.reserved);
+}
+
+static void toggle_silent(uint32_t value) {
+    poll_expect();
+    response(FX_EMPTY, 0, 0, 0);
+    step();
+    expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(EVENT));
+    FxZ63MenuHandle h;
+    assert(Q.bytes == sizeof(h));
+    memcpy(&h, Q.data, sizeof(h));
+    assert(h.handle == SILENT_ROW && !h.reserved);
+    FxZ63Menu2Event event = {SILENT_ROW, 1, value, 0};
+    response(FX_OK, 0, &event, sizeof(event));
+    step();
+    serve_idle();
 }
 
 static void begin_choose(uint32_t value) {
@@ -970,6 +1043,30 @@ int main(int argc, char **argv) {
                volume_sets == 7u && volume_gets == 6u && previews == 5u);
         choose(0u);
         assert(last_selected == 0u && last_volume == 2u && clears == 2u && service_closes == 2u);
+        return 0;
+    }
+    if (!strcmp(test, "silent_sound")) {
+        /* 1) Turn ON E-shutter sound without custom WAV: binds service, enables silent sound, previews. */
+        toggle_silent(1u);
+        assert(service_silent_sound == 1u && silent_sets == 1u && silent_gets == 1u && previews == 1u);
+        assert(last_silent_val == 1u && !last_silent_failed && silent_updates == 1u && service_closes == 0u);
+        /* 2) Select a custom WAV while E-shutter sound is ON: reuses open binding. */
+        choose(2u);
+        assert(publishes == 1u && queries == 1u && previews == 2u && last_selected == 2u && service_closes == 0u);
+        /* 3) Turn custom WAV Off: clears custom slots, keeps service open because E-shutter sound is ON. */
+        choose(0u);
+        assert(last_selected == 0u && clears == 1u && service_closes == 0u && service_silent_sound == 1u);
+        /* 4) Turn E-shutter sound Off: disables silent sound and closes service cleanly. */
+        toggle_silent(0u);
+        assert(service_silent_sound == 0u && silent_sets == 2u && silent_gets == 2u);
+        assert(last_silent_val == 0u && !last_silent_failed && service_closes == 1u);
+        /* 5) Readback mismatch rolls back UI to Off (retry) and closes unused service. */
+        silent_get_wrong = 1u;
+        toggle_silent(1u);
+        assert(last_silent_val == 0u && last_silent_failed == 1u && service_closes == 2u);
+        /* 6) Retry succeeds cleanly. */
+        toggle_silent(1u);
+        assert(last_silent_val == 1u && !last_silent_failed && service_silent_sound == 1u);
         return 0;
     }
     if (!strcmp(test, "stopping")) {
