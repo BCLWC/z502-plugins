@@ -270,9 +270,16 @@ int main(void) {
     assert(list_updates == 1u && last_list_sel == FX_Z502_REC_BEEP_OFF && srv_open_calls == 0u);
     assert(cfg_writes == 0u && cfg_len == 0u);
 
+    click(RB_ITEM_PREVIEW);
+    assert(last_preview_kind == FX_Z502_REC_BEEP_PREVIEW_START && preview_calls == 1u);
+    click(RB_ITEM_PREVIEW);
+    assert(last_preview_kind == FX_Z502_REC_BEEP_PREVIEW_STOP && preview_calls == 2u);
+    assert(st.service == SRV_TOK && last_mode == FX_Z502_REC_BEEP_OFF);
+    assert(cfg_writes == 0u && srv_close_calls == 0u && srv_open_calls == 1u);
+
     /* Cycle Tone: CLASSIC(0) -> DOUBLE(1) -> SINGLE(2) -> CUSTOM(3). */
     click(RB_ITEM_TONE);
-    assert(last_tone == FX_Z502_REC_BEEP_TONE_DOUBLE && srv_close_calls == 1u);
+    assert(last_tone == FX_Z502_REC_BEEP_TONE_DOUBLE && srv_close_calls == 0u);
     click(RB_ITEM_TONE);
     assert(last_tone == FX_Z502_REC_BEEP_TONE_SINGLE);
     click(RB_ITEM_TONE);
@@ -294,7 +301,7 @@ int main(void) {
 
     /* Turn OFF -> clears service, preserves saved preference. */
     click(RB_ITEM_OFF);
-    assert(clear_calls == 1u && st.service == 0u);
+    assert(clear_calls == 1u && st.service == 0u && srv_close_calls == 1u);
 
     /* Failure on CONFIG_SET rolls back cleanly without overwriting last saved record. */
     inject_cfg_rc = FX_STATE;

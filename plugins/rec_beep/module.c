@@ -83,7 +83,7 @@ static struct {
     uint32_t mode, tone, volume, custom_mask;
     uint32_t want_mode, want_tone, want_volume;
     uint32_t want_preview, preview_kind, next_preview_kind;
-    uint32_t failed, temp_close;
+    uint32_t failed;
     uint64_t cfg_file;
     uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring;
     uint64_t wav_file;
@@ -492,7 +492,6 @@ static void rollback(void) {
     st.wav_loading = 0u;
     st.mode = st.want_mode = FX_Z502_REC_BEEP_OFF;
     st.want_preview = 0u;
-    st.temp_close = 0u;
     st.failed = 1u;
     st.cfg_dirty = 0u;
     st.cfg_tries = 0u;
@@ -511,7 +510,6 @@ static int handle_menu_event(const FxServiceReply *reply) {
     st.want_tone = st.tone;
     st.want_volume = st.volume;
     st.want_preview = 0u;
-    st.temp_close = 0u;
     if (ev.value == RB_ITEM_OFF) {
         st.want_mode = FX_Z502_REC_BEEP_OFF;
         st.cfg_dirty = st.cfg ? 1u : 0u;
@@ -537,7 +535,6 @@ static int handle_menu_event(const FxServiceReply *reply) {
         st.cfg_tries = 0u;
         st.want_preview = 1u;
         st.preview_kind = FX_Z502_REC_BEEP_PREVIEW_START;
-        if (st.mode == FX_Z502_REC_BEEP_OFF) st.temp_close = 1u;
     } else if (ev.value == RB_ITEM_VOLUME) {
         st.want_volume = st.volume >= FX_Z502_REC_BEEP_VOL_MAX
                          ? FX_Z502_REC_BEEP_VOL_MIN : st.volume + 1u;
@@ -545,12 +542,10 @@ static int handle_menu_event(const FxServiceReply *reply) {
         st.cfg_tries = 0u;
         st.want_preview = 1u;
         st.preview_kind = FX_Z502_REC_BEEP_PREVIEW_START;
-        if (st.mode == FX_Z502_REC_BEEP_OFF) st.temp_close = 1u;
     } else {
         st.want_preview = 1u;
         st.preview_kind = st.next_preview_kind;
         st.next_preview_kind ^= 1u;
-        if (st.mode == FX_Z502_REC_BEEP_OFF) st.temp_close = 1u;
     }
     start_srv_action();
     return 1;
@@ -721,21 +716,16 @@ static int consume(const FxServiceReply *reply) {
         if (st.want_preview) {
             st.want_preview = 0u;
             st.phase = PH_SRV_PREVIEW;
-        } else if (st.temp_close) {
-            st.temp_close = 0u;
-            st.phase = PH_SRV_CLOSE;
         } else {
             st.phase = PH_UPDATE;
         }
         return 1;
     }
     case PH_SRV_PREVIEW:
-        if (st.temp_close) {
-            st.temp_close = 0u;
-            st.phase = PH_SRV_CLOSE;
-        } else {
-            st.phase = PH_UPDATE;
-        }
+        /* Playback is queued. Detaching here invalidates both PCM slots before
+         * the audio worker can fetch them. OFF still suppresses movie events.
+         * Explicit OFF and module stop release the binding. */
+        st.phase = PH_UPDATE;
         return 1;
     case PH_SRV_CLEAR:
         st.mode = FX_Z502_REC_BEEP_OFF;
