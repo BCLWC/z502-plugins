@@ -1,5 +1,8 @@
 # z502-plugins
 
+> [!TIP]
+> 安装教程与打包好的插件见 [z502-fenestra 安装教程](https://github.com/BCLWC/z502-fenestra/blob/main/docs/INSTALL-zh.md) 和 [Releases](https://github.com/BCLWC/z502-fenestra/releases)。
+
 面向 Nikon Z50II C 1.03 的 Fenestra EL0 插件。仅在宿主及离线 QEMU 环境开发，尚未实机验收。仓库只维护源码与测试，不包含 Loader、固件或平台实现。
 
 ## 独立构建
