@@ -82,6 +82,9 @@ directories = sorted(p.parent for p in (ROOT / "plugins").glob("*/plugin.json"))
 for directory in directories:
     extra = ("bad_choice", "off_idle", "wrong_direction", "taken", "reserved",
              "bad_posture", "set_error") if directory.name == "orientation" else ()
+    if directory.name == "highlight":
+        extra = ("bad_choice", "off_idle", "wrong_offset", "taken", "reserved",
+                 "bad_photo", "bad_video", "bad_limit", "set_error")
     for case in CASES + extra:
         setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
 

@@ -25,12 +25,21 @@ python3 -B tools/check_public_export.py
 | 文件 | Fenestra 菜单 | 开启后的行为 |
 | --- | --- | --- |
 | `grid.wlm` | Shooting Assist → Unlock grids | 扩展照片、视频构图线菜单。起始选择跟随原厂值，关闭恢复原厂菜单 |
+| `hilight.wlm` | Photo → Highlight trim | 为高光重点测光叠加临时微调，不改变原厂测光模式 |
 | `orient.wlm` | Video → Video orientation | Off 跟随原厂。可选 90 CW、90 CCW、180 或 Auto，仅设置新视频的显示方向 |
 | `language.wlm` | System → Unlock languages | 放行语言列表，保持当前语言。关闭撤销放行 |
 | `battery.wlm` | System → Battery | 显示百分比、外接电源、未知或耗尽状态。不修改电量阈值 |
 | `memory.wlm` | System → Pool / max (KiB) | 扣除保留空间后的可借总量和最大单块，单位 KiB。只查询，不借用 |
 
-菜单文字采用 ASCII。开关按 OK 切换，方向列表需选中一行后按 OK 确认。等待数值稳定后再操作。每个插件启动时只注册一条菜单，初始为 Off。首次开启时才申请对应服务。服务已占用或不可用时，菜单会回到 `Off (retry)`。确认条件恢复后按 OK 重试。监控插件在开启时读取一次，之后每 5 秒查询，数值不变时不请求重绘。
+菜单文字采用 ASCII。开关按 OK 切换，方向和测光列表需选中一行后按 OK 确认。等待数值稳定后再操作。每个插件启动时只注册一条菜单，初始为 Off。首次开启时才申请对应服务。服务已占用或不可用时，菜单会回到 `Off (retry)`。确认条件恢复后按 OK 重试。监控插件在开启时读取一次，之后每 5 秒查询，数值不变时不请求重绘。
+
+### 高光重点测光微调
+
+使用提供 `camera.exposure.highlight` v1 的 Port（Z50II C 1.03 从 v0.3.3-p4 起）。运行 `python3 -B tools/package.py highlight`，保留 8.3 短文件名 `hilight.wlm`。
+
+1. 在相机原厂菜单中选择高光重点测光。插件不会替你切换模式；矩阵、中央重点和点测光仍按原厂设置工作。
+2. 在 Fenestra → Photo → Highlight trim 选择 −1/3、−1、−2、+1/3、+1 或 +2 EV。按 OK 后星号标出已确认的微调值。方向与原厂微调一致，正常范围内合计限制为 ±3 EV。
+3. 选择 Off 并按 OK 会释放服务。退出或故障清理恢复原厂行为。仅影响本次会话中相机使用该测光值的计算，不写入原厂设置。宿主和 QEMU 可检查计算与菜单状态，实际照片及视频曝光尚未实机验收。
 
 ### 视频方向
 
@@ -51,7 +60,7 @@ python3 -B tools/package.py
 
 - 构建工具只使用 `FX_SDK_QUERY`、`FX_SDK_BINDING`，EL0 入口 ABI 为 1。请求间隔提示 125 ms，沿用默认执行预算 100 ms。Core 和 Port 的 ABI v3 与插件入口 ABI 分开计数。
 - `tests/run.py` 在宿主编译每个实际入口，以模拟服务应答检查调用顺序、关闭、异常和快速重开。另需运行 Port 宿主回归及 QEMU 测试来验证服务自身的清理。
-- `tools/package.py grid` 只打包一个插件。省略名称生成五个独立 ZIP，位于 `build/packages/`。每份包含 WLM、服务依赖与版本清单、文档、许可证和校验表。
+- `tools/package.py grid` 只打包一个插件。省略名称生成六个独立 ZIP，位于 `build/packages/`。每份包含 WLM、服务依赖与版本清单、文档、许可证和校验表。
 - 在离线虚拟卡测试时只将选定的 WLM 加入 `FENESTRA/PLUGINS/`。不要把测试夹具、旧版副本或开发用插件放在同一实例中。升级和回退时先停止仿真，在新的虚拟卡副本上替换同名 WLM 并重新校验。此流程没有运行时热替换。
 - 服务通过 `z63.menu` v1 绑定的 v2 消息交互。每次入口最多提交一个请求，暂忙最多重试三次。停止时先尝试释放已知业务和菜单绑定，再排空事件。若停止窗口已过或插件故障，由 Port 负责清理持有的绑定。实机关机恢复及异常断电均未验证。
 

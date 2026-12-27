@@ -2,6 +2,7 @@
 #include <string.h>
 #include "../common/plugin.h"
 #include "port_orientation.h"
+#include "port_highlight_metering.h"
 #include "port_grid.h"
 #include "port_language.h"
 #include "port_power_status.h"
@@ -49,16 +50,26 @@ static int orientation(void) {
     return !strcmp(plugin.service, ORIENTATION_NAME);
 }
 
+static int highlight(void) {
+    return !strcmp(plugin.service, HIGHLIGHT_NAME);
+}
+
+static const char *const turns[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
+static const char *const trims[] = {"Off", "-1/3 EV", "-1 EV", "-2 EV", "+1/3 EV", "+1 EV", "+2 EV"};
+static unsigned count(void) {
+    return highlight() ? sizeof(trims) / sizeof(*trims) : sizeof(turns) / sizeof(*turns);
+}
+
 static void update(uint32_t value, const char *label) {
-    if (orientation()) {
-        static const char *const names[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
+    if (orientation() || highlight()) {
+        const char *const *names = highlight() ? trims : turns;
         expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(LIST_SET));
         FxZ63Menu2ListChunk chunk;
         assert(Q.bytes == sizeof(chunk));
         memcpy(&chunk, Q.data, sizeof(chunk));
-        assert(chunk.handle == ROW && chunk.total == 5 && chunk.count == 5);
+        assert(chunk.handle == ROW && chunk.total == count() && chunk.count == count());
         assert(chunk.selected == value && !chunk.reserved && !chunk.offset);
-        for (unsigned i = 0; i < 5; ++i) {
+        for (unsigned i = 0; i < count(); ++i) {
             const char *expected = i == value ? label : names[i];
             assert(chunk.labels[i][0] == (i == value ? '*' : ' '));
             assert(chunk.labels[i][1] == ' ');
@@ -84,14 +95,24 @@ static void update(uint32_t value, const char *label) {
 static const char *service(uint32_t on) {
     assert(Q.arg[0] == FX_BIND_CALL && Q.arg[1] == SERVICE_TOKEN);
     if (orientation()) {
-        static const char *const names[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
         OrientationSet set;
         assert(Q.arg[2] == ORIENTATION_SET && Q.bytes == sizeof(set));
         memcpy(&set, Q.data, sizeof(set));
         assert(set.direction == on && on <= ORIENTATION_AUTO && !set.reserved);
         OrientationStatus st = {on, ORIENTATION_READY, POSTURE_UNKNOWN, 0};
         response(FX_OK, 0, &st, sizeof(st));
-        return names[on];
+        return turns[on];
+    }
+    if (highlight()) {
+        static const int32_t amount[] = {0, -2, -6, -12, 2, 6, 12};
+        HighlightSet set;
+        assert(Q.arg[2] == HIGHLIGHT_SET && Q.bytes == sizeof(set));
+        memcpy(&set, Q.data, sizeof(set));
+        assert(on < count() && set.extra == amount[on] && !set.reserved);
+        HighlightStatus st = {.extra = set.extra, .extra_max = 12, .total_max = 18,
+                              .photo = HIGHLIGHT_YES, .video = HIGHLIGHT_UNKNOWN};
+        response(FX_OK, 0, &st, sizeof(st));
+        return trims[on];
     }
     if (!strcmp(plugin.service, GRID_NAME)) {
         GridUnlock g;
@@ -137,16 +158,16 @@ static void setup(void) {
     assert(Q.bytes == sizeof(row));
     memcpy(&row, Q.data, sizeof(row));
     assert(row.version == 2 && row.size == sizeof(row) && !row.value && row.visible && row.enabled);
-    if (orientation()) {
-        assert(row.place == FX_Z63_MENU_PLACE_CAT_VIDEO && row.control == FX_Z63_MENU2_CONTROL_LIST);
-        assert(!row.option_count && !plugin.refresh_ms && plugin.version == ORIENTATION_VERSION);
+    if (orientation() || highlight()) {
+        assert(row.place == (highlight() ? FX_Z63_MENU_PLACE_CAT_PHOTO : FX_Z63_MENU_PLACE_CAT_VIDEO) && row.control == FX_Z63_MENU2_CONTROL_LIST);
+        assert(!row.option_count && !plugin.refresh_ms && plugin.version == (highlight() ? HIGHLIGHT_VERSION : ORIENTATION_VERSION));
     } else {
         assert(row.control == FX_Z63_MENU2_CONTROL_CHOICE && row.option_count == 2);
     }
     assert(!strcmp(row.id, plugin.id) && row.place == plugin.place);
     response(FX_OK, ROW, 0, 0);
     step();
-    if (orientation()) update(0, "Off");
+    if (orientation() || highlight()) update(0, "Off");
     poll();
     api.time_ms = 60000;
     response(FX_EMPTY, 0, 0, 0);
@@ -183,7 +204,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(test, "bad_choice")) {
-        FxZ63Menu2Event bad = {ROW, 1, ORIENTATION_AUTO + 1, 0};
+        FxZ63Menu2Event bad = {ROW, 1, count(), 0};
         response(FX_OK, 0, &bad, sizeof(bad));
         assert(fenestra_module_entry(&api.base) != 0);
         return 0;
@@ -243,18 +264,31 @@ int main(int argc, char **argv) {
             response(FX_OK, 0, &st, sizeof(st));
             bad = 1;
         }
-        if (!strcmp(test, "set_error")) {
-            response(FX_STATE, 0, 0, 0);
+    } else if (highlight() && !bad) {
+        HighlightStatus st;
+        memcpy(&st, ex.reply.data, sizeof(st));
+        if (!strcmp(test, "wrong_offset")) st.extra = 2;
+        else if (!strcmp(test, "taken")) st.reason = HIGHLIGHT_TAKEN;
+        else if (!strcmp(test, "reserved")) st.reserved = 1;
+        else if (!strcmp(test, "bad_photo")) st.photo = HIGHLIGHT_UNKNOWN + 1;
+        else if (!strcmp(test, "bad_video")) st.video = HIGHLIGHT_UNKNOWN + 1;
+        else if (!strcmp(test, "bad_limit")) st.extra_max = 1;
+        if (memcmp(&st, ex.reply.data, sizeof(st))) {
+            response(FX_OK, 0, &st, sizeof(st));
             bad = 1;
         }
+    }
+    if (!strcmp(test, "set_error")) {
+        response(FX_STATE, 0, 0, 0);
+        bad = 1;
     }
     step();
     if (!bad) {
         update(1, label);
-        if (orientation()) {
+        if (orientation() || highlight()) {
             choose(1); /* Already active. No second open or duplicate SET. */
             update(1, label);
-            for (unsigned turn = 2; turn <= ORIENTATION_AUTO; ++turn) {
+            for (unsigned turn = 2; turn < count(); ++turn) {
                 choose(turn);
                 label = service(turn);
                 step();
