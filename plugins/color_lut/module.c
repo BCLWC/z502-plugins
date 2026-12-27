@@ -1,0 +1,471 @@
+/* Menu and requests. One request for each call of the entry, the answer comes with the next call.
+ * The table is computed piece by piece while it is sent, so there is no copy of it here. */
+#include "fenestra_sdk.h"
+#include "port_color_lut.h"
+#include "port_menu.h"
+#include "cube.h"
+#include "recipes.h"
+
+#define FOLDER "LUTS\\"
+enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 3 };
+enum { NODES = COLOR_LUT_CHUNK_MAX / COLOR_LUT_NODE_BYTES };
+typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
+_Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
+_Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit the list");
+_Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
+
+enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
+             SERVICE, BEGIN, CHUNK, COMMIT, QUERY, SERVICE_DONE };
+enum Job { IDLE, TEXT, RECIPE, STATUS };
+enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, FAILED };
+
+static struct {
+    FxSdkClient client;
+    enum Phase phase;
+    enum Job job;
+    enum Note note;
+    uint64_t menu, files, file, service;
+    uint32_t owner, generation, stopping, tries;
+    uint32_t row, list_at, want;            /* want: the last row that was chosen, or NONE */
+    uint32_t active, chosen, failed;        /* recipe + 1, 0: none */
+    uint32_t number, read, slot, sent, crc, status_known;
+    ColorLutStatus status;
+    char cube_name[2][RECIPE_FILE];         /* what cube[] holds */
+    Recipes recipes;
+    LutParser parser;
+    LutBake bake;
+    ColorLutChunk chunk;
+    LutRaw cube[2];
+} s;
+
+static void copy(void *to, const void *from, size_t n) {
+    for (size_t i = 0; i < n; ++i) ((uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+}
+
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+/* ---- list ---- */
+static uint32_t add(Text t, uint32_t at, const char *text) {
+    while (*text && at + 1u < FX_Z63_MENU2_LIST_LABEL_UTF16) t[at++] = (uint8_t)*text++;
+    return at;
+}
+
+static uint32_t add_number(Text t, uint32_t at, uint32_t v) {
+    char digits[11];
+    uint32_t n = 10u;
+    digits[n] = 0;
+    do digits[--n] = (char)('0' + v % 10u); while (v /= 10u);
+    return add(t, at, digits + n);
+}
+
+static uint32_t rows(void) { return 1u + s.recipes.count + (s.recipes.count ? (uint32_t)EXTRA : 1u); }
+
+static void off_row(Text t) {
+    static const char *const text[] = {"Off", "Off (no RECIPES.TXT)", "Off (list line ", "Off (no cube file)", "Off (cube line ",
+        "Off (cube not usable)", "Off (cube too short)", "Off (card error)", "Off (camera busy)", "Off (no memory)",
+        "Off (not installed)", "Off (failed)"};
+    uint32_t at = add(t, 2u, text[s.note]);
+    if (s.note == LIST_LINE || s.note == CUBE_LINE) add(t, add_number(t, at, s.number), ")");
+}
+
+static void count_row(Text t) {
+    if (!s.status_known) { add(t, 2u, "Status"); return; }
+    const uint32_t at = add_number(t, add(t, 2u, "Done "), s.status.applied);
+    add_number(t, add(t, at, ", skipped "), s.status.skipped);
+}
+
+/* what is needed to find out why pictures stay as they are */
+static void last_row(Text t) {
+    static const char *const why[] = {"", "unreadable ", "format ", "size ", "memory ", "locked "};
+    uint32_t at = 2u;
+    if (!s.status_known) { add(t, at, "Last photo"); return; }
+    at = add(t, at, s.status.skip <= COLOR_LUT_SKIP_LOCKED ? why[s.status.skip] : "? ");
+    if (s.status.skip == COLOR_LUT_SKIP_FORMAT) {
+        at = add(t, add_number(t, at, s.status.last_format & 0xffffu), "/");
+        add_number(t, at, s.status.last_format >> 16);
+        return;
+    }
+    at = add(t, add_number(t, at, s.status.last_size & 0xffffu), "x");
+    at = add_number(t, at, s.status.last_size >> 16);
+    if (!s.status.skip) add(t, add_number(t, add(t, at, " "), s.status.last_us / 1000u), "ms");
+}
+
+static void label(uint32_t i, Text t) {
+    const uint32_t n = s.recipes.count, busy = s.phase == LIST && s.job == RECIPE ? s.chosen : 0u;
+    t[0] = i <= n && i == s.active ? '*' : ' ';
+    t[1] = ' ';
+    if (!i) off_row(t);
+    else if (i <= n) {
+        if (i == busy) t[0] = '~';
+        else if (i == s.failed) t[0] = '!';
+        copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
+    }
+    else if (i == n + 1u) add(t, 2u, n ? "Reload list" : "Load list");
+    else if (i == n + 2u) count_row(t);
+    else last_row(t);
+}
+
+/* ---- what comes next ---- */
+static const char *file_of(uint32_t which) {
+    const Recipe *q = &s.recipes.item[s.chosen - 1u];
+    return q->strength[which] ? q->file[which] : "";
+}
+
+/* the slot that holds this file, or NONE */
+static uint32_t slot_of(const char *name) {
+    for (uint32_t i = 0; i < 2u; ++i) if (s.cube[i].grid && same(name, s.cube_name[i])) return i;
+    return NONE;
+}
+
+/* a file of the recipe that has to be read first, and a slot for it */
+static const char *missing(void) {
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const char *name = file_of(i), *other = file_of(1u - i);
+        if (!*name || slot_of(name) != NONE) continue;
+        s.slot = *other && slot_of(other) == 0u ? 1u : 0u;
+        return name;
+    }
+    return 0;
+}
+
+static void next(void) {
+    s.tries = 0;
+    if (s.job == TEXT || (s.job == RECIPE && missing())) s.phase = s.files ? OPEN : FILES;
+    else if (s.files) s.phase = FILES_DONE;
+    else if (s.job == RECIPE) s.phase = s.service ? BEGIN : SERVICE;
+    else if (s.job == STATUS) s.phase = s.service ? QUERY : SERVICE;
+    /* Closing makes the camera use its own colours and gives back all memory. */
+    else if (s.service && !s.active) s.phase = SERVICE_DONE;
+    else { s.phase = LIST; s.list_at = 0; }
+}
+
+/* The recipe in use stays in use: the camera changes tables only when a new one is complete. */
+static void give_up(enum Note note, uint32_t number) {
+    s.note = note;
+    s.number = number;
+    if (s.job == RECIPE) s.failed = s.chosen;
+    if (s.job == TEXT) s.recipes.count = 0;
+    s.job = IDLE;
+    s.file = 0;
+    next();
+}
+
+static void choose(uint32_t row) {
+    const uint32_t n = s.recipes.count;
+    if (row >= rows()) { next(); return; }      /* the list got shorter meanwhile */
+    if (row > n + 1u) s.job = STATUS;
+    else {
+        s.note = FINE;
+        s.failed = 0;
+        if (!row) s.active = 0;
+        else if (row <= n) { s.job = RECIPE; s.chosen = row; }
+        else {
+            /* the files may be others now */
+            s.job = TEXT;
+            s.active = s.cube[0].grid = s.cube[1].grid = 0;
+            s.status_known = 0;
+        }
+    }
+    if (s.job == RECIPE) { s.phase = LIST; s.list_at = 0; }     /* show the mark first */
+    else next();
+}
+
+/* ---- table ---- */
+static uint32_t crc32(uint32_t crc, const uint8_t *data, uint32_t bytes) {
+    crc = ~crc;
+    while (bytes--) {
+        crc ^= *data++;
+        for (int i = 0; i < 8; ++i) crc = crc >> 1 ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static uint32_t nodes(void) { return s.bake.grid * s.bake.grid * s.bake.grid; }
+
+static void next_chunk(void) {
+    uint32_t n = nodes() - s.sent;
+    if (!n) { s.phase = COMMIT; return; }
+    if (n > NODES) n = NODES;
+    s.chunk.offset = s.sent * COLOR_LUT_NODE_BYTES;
+    s.chunk.bytes = n * COLOR_LUT_NODE_BYTES;
+    lut_bake_nodes(&s.bake, s.sent, n, s.chunk.data);
+    s.crc = crc32(s.crc, s.chunk.data, s.chunk.bytes);
+    s.sent += n;
+    s.phase = CHUNK;
+}
+
+static int prepare(void) {
+    const Recipe *q = &s.recipes.item[s.chosen - 1u];
+    const uint32_t base = slot_of(file_of(0)), style = slot_of(file_of(1));
+    const LutRecipe r = {
+        .base = base != NONE ? &s.cube[base] : 0, .style = style != NONE ? &s.cube[style] : 0,
+        .base_strength = (uint32_t)q->strength[0], .style_strength = (uint32_t)q->strength[1],
+        .wb_ab = q->wb_ab, .wb_gm = q->wb_gm, .highlight = q->highlight, .shadow = q->shadow,
+        .saturation = q->saturation, .chrome = (uint32_t)q->chrome, .chrome_blue = (uint32_t)q->chrome_blue,
+    };
+    s.sent = s.crc = 0;
+    return lut_bake_begin(&s.bake, &r) == LUT_OK;
+}
+
+/* ---- requests ---- */
+static FxResult bind(const FxServiceModule *api, uint64_t handle, uint32_t op, const void *data, uint32_t bytes) {
+    return fx_sdk_platform(&s.client, api, FX_BIND_CALL, handle, op, 0u, data, bytes);
+}
+
+static FxResult close(const FxServiceModule *api, uint64_t handle) {
+    return fx_sdk_platform(&s.client, api, FX_BIND_CLOSE, handle, 0u, 0u, 0, 0u);
+}
+
+static FxResult menu(const FxServiceModule *api, uint32_t op, const void *data, uint32_t bytes) {
+    return bind(api, s.menu, (FX_Z63_MENU2_VERSION << 8) | op, data, bytes);
+}
+
+static FxResult submit(const FxServiceModule *api) {
+    FxFileRequest file = {0};
+    switch (s.phase) {
+    case MENU:
+        return fx_sdk_open(&s.client, api, FX_Z63_MENU_BINDING, FX_Z63_MENU_VERSION);
+    case REGISTER: {
+        static const uint16_t zh[] = u"\u8272\u5f69 LUT", en[] = u"Color LUT";
+        static const uint16_t help_zh[] = u"\u76f4\u51fa JPEG \u5957\u7528 LUTS/RECIPES.TXT \u91cc\u7684\u914d\u65b9";
+        static const uint16_t help_en[] = u"JPEG photos: recipes of LUTS/RECIPES.TXT";
+        FxZ63Menu2Row row = {0};
+        _Static_assert(sizeof(zh) <= sizeof(row.title_zh) && sizeof(en) <= sizeof(row.title_en) &&
+                       sizeof(help_zh) <= sizeof(row.help_zh) && sizeof(help_en) <= sizeof(row.help_en), "texts fit");
+        row.size = sizeof(row);
+        row.version = FX_Z63_MENU2_VERSION;
+        row.place = FX_Z63_MENU_PLACE_CAT_PHOTO;
+        row.order = 20;
+        row.control = FX_Z63_MENU2_CONTROL_LIST;
+        row.visible = row.enabled = 1u;
+        copy(row.id, "z502_color_lut", 14u);
+        copy(row.title_zh, zh, sizeof(zh));
+        copy(row.title_en, en, sizeof(en));
+        copy(row.help_zh, help_zh, sizeof(help_zh));
+        copy(row.help_en, help_en, sizeof(help_en));
+        return menu(api, FX_Z63_MENU2_REGISTER, &row, sizeof(row));
+    }
+    case LIST: {
+        FxZ63Menu2ListChunk list = {0};
+        list.handle = s.row;
+        list.total = rows();
+        list.offset = s.list_at;
+        list.count = list.total - s.list_at < FX_Z63_MENU2_LIST_CHUNK ? list.total - s.list_at : FX_Z63_MENU2_LIST_CHUNK;
+        list.selected = s.active;
+        for (uint32_t i = 0; i < list.count; ++i) label(s.list_at + i, list.labels[i]);
+        return menu(api, FX_Z63_MENU2_LIST_SET, &list, sizeof(list));
+    }
+    case POLL: {
+        const FxZ63MenuHandle handle = {s.row, 0u};
+        return menu(api, FX_Z63_MENU2_EVENT, &handle, sizeof(handle));
+    }
+    case FILES:
+        return fx_sdk_open(&s.client, api, "z63.file", 1u);
+    case OPEN: {
+        const char *name = s.job == TEXT ? "RECIPES.TXT" : missing();
+        const uint32_t at = sizeof(FOLDER) - 1u;
+        _Static_assert(sizeof(FOLDER) - 1u + RECIPE_FILE <= sizeof(file.name), "path fits");
+        copy(file.name, FOLDER, at);
+        for (uint32_t i = 0; name && name[i]; ++i) file.name[at + i] = name[i];
+        return bind(api, s.files, FX_FILE_OPEN, &file, sizeof(file));
+    }
+    case READ:
+        file.handle = s.file;
+        file.bytes = FX_SERVICE_BYTES;
+        return bind(api, s.files, FX_FILE_READ, &file, sizeof(file));
+    case CLOSE:
+        file.handle = s.file;
+        return bind(api, s.files, FX_FILE_CLOSE, &file, sizeof(file));
+    case FILES_DONE:
+        return close(api, s.files);
+    case SERVICE:
+        return fx_sdk_open(&s.client, api, COLOR_LUT_NAME, COLOR_LUT_VERSION);
+    case BEGIN: {
+        const ColorLutBegin b = {COLOR_LUT_KIND_3D_YCC, COLOR_LUT_DOMAIN_PHOTO, s.bake.grid,
+                                 nodes() * COLOR_LUT_NODE_BYTES, s.recipes.swap_chroma ? COLOR_LUT_SWAP_CHROMA : 0u, 0u};
+        return bind(api, s.service, COLOR_LUT_STAGE_BEGIN, &b, sizeof(b));
+    }
+    case CHUNK:
+        return bind(api, s.service, COLOR_LUT_STAGE_CHUNK, &s.chunk, (uint32_t)offsetof(ColorLutChunk, data) + s.chunk.bytes);
+    case COMMIT: {
+        const ColorLutCommit c = {s.crc, 0u};
+        return bind(api, s.service, COLOR_LUT_COMMIT, &c, sizeof(c));
+    }
+    case QUERY:
+        return bind(api, s.service, COLOR_LUT_QUERY, 0, 0u);
+    case SERVICE_DONE:
+        return close(api, s.service);
+    }
+    return FX_STATE;
+}
+
+/* ---- answers ---- */
+static void error(uint32_t result) {
+    enum Note note = FAILED;
+    if (result == FX_BUSY) note = BUSY;
+    else if (result == FX_BUDGET) note = MEMORY;
+    else if (s.phase == OPEN && result == FX_EMPTY) note = s.job == TEXT ? NO_LIST : NO_CUBE;
+    else if (s.phase >= FILES && s.phase <= CLOSE) note = CARD;
+    else if (s.phase == SERVICE || s.phase == BEGIN) note = NOT_READY;
+    if (result == FX_STALE && s.phase >= BEGIN && s.phase <= QUERY) s.active = 0;   /* the camera has let go of it */
+    give_up(note, 0u);
+}
+
+static void read_done(void) {
+    if (s.job == TEXT) {
+        if (!recipes_end(&s.recipes)) { give_up(LIST_LINE, s.recipes.wrong); return; }
+    } else {
+        const LutResult r = lut_parse_end(&s.parser);
+        if (r != LUT_OK) { give_up(r == LUT_E_INCOMPLETE ? CUBE_SHORT : CUBE_LINE, s.parser.line_no); return; }
+    }
+    s.phase = CLOSE;
+}
+
+static void read_some(const FxServiceReply *reply) {
+    if (!reply->bytes) { read_done(); return; }
+    s.read += reply->bytes;
+    if (s.job == TEXT) {
+        if (s.read > TEXT_BYTES_MAX) give_up(CARD, 0u);
+        else if (!recipes_feed(&s.recipes, reply->data, reply->bytes)) give_up(LIST_LINE, s.recipes.wrong);
+        return;
+    }
+    const LutResult r = lut_parse_feed(&s.parser, reply->data, reply->bytes);
+    if (r != LUT_OK || s.read > FILE_BYTES_MAX) give_up(r == LUT_E_SYNTAX ? CUBE_LINE : CUBE_KIND, s.parser.line_no);
+}
+
+/* 0: nothing sensible can be done, leave. The Port then takes everything back. */
+static int consume(const FxServiceReply *reply) {
+    if (s.phase == POLL && reply->result == FX_EMPTY) {
+        s.tries = 0;
+        /* only the last of several quick choices counts */
+        if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
+        return 1;
+    }
+    if (reply->result == FX_BUSY && s.tries++ < TRIES) return 1;
+    /* already closed is as good */
+    const int closed = reply->result == FX_STALE && (s.phase == FILES_DONE || s.phase == SERVICE_DONE);
+    if (reply->result != FX_OK && !closed) {
+        if (s.phase <= POLL || s.phase == FILES_DONE || s.phase == SERVICE_DONE) return 0;
+        error(reply->result);
+        return 1;
+    }
+    s.tries = 0;
+    switch (s.phase) {
+    case MENU:
+        if (!(s.menu = reply->value[0])) return 0;
+        s.phase = REGISTER;
+        break;
+    case REGISTER:
+        if (!reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
+        s.row = (uint32_t)reply->value[0];
+        next();
+        break;
+    case LIST:
+        s.list_at += FX_Z63_MENU2_LIST_CHUNK;
+        if (s.list_at < rows()) break;
+        if (s.job != IDLE) next();
+        else s.phase = POLL;
+        break;
+    case POLL: {
+        FxZ63Menu2Event event;
+        if (reply->bytes != sizeof(event)) return 0;
+        copy(&event, reply->data, sizeof(event));
+        if (event.handle != s.row || event.event != 1u || event.reserved) return 0;
+        s.want = event.value;
+        break;
+    }
+    case FILES:
+        if (!(s.files = reply->value[0])) return 0;
+        next();
+        break;
+    case OPEN:
+        if (!(s.file = reply->value[0])) return 0;
+        s.read = 0;
+        if (s.job == TEXT) recipes_begin(&s.recipes);
+        else {
+            const char *name = missing();
+            uint32_t i = 0;
+            if (!name) return 0;
+            do s.cube_name[s.slot][i] = name[i]; while (name[i++]);
+            (void)lut_parse_begin(&s.parser, &s.cube[s.slot]);      /* not valid until it is complete */
+        }
+        s.phase = READ;
+        break;
+    case READ:
+        if (reply->bytes > FX_SERVICE_BYTES) return 0;
+        read_some(reply);
+        break;
+    case CLOSE:
+        s.file = 0;
+        if (s.job == TEXT) s.job = IDLE;
+        next();
+        break;
+    case FILES_DONE:
+        s.files = 0;
+        next();
+        break;
+    case SERVICE:
+        if (!(s.service = reply->value[0])) return 0;
+        next();
+        break;
+    case BEGIN:
+    case CHUNK:
+        next_chunk();
+        break;
+    case COMMIT:
+    case QUERY:
+        if (reply->bytes != sizeof(s.status)) return 0;
+        copy(&s.status, reply->data, sizeof(s.status));
+        s.status_known = 1u;
+        if (s.phase == COMMIT) {
+            if (s.status.active_crc32 != s.crc || s.status.active_grid != s.bake.grid) return 0;
+            s.active = s.chosen;
+        }
+        s.job = IDLE;
+        next();
+        break;
+    case SERVICE_DONE:
+        s.service = 0;
+        next();
+        break;
+    }
+    if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);
+    return 1;
+}
+
+/* STOP may clear the last reply before entry. Do not wait for it. Close one binding for each call, the colours first. */
+static FxResult stop(const FxServiceModule *api) {
+    uint64_t *const open[] = {&s.service, &s.files, &s.menu};
+    s.stopping = 1u;
+    s.client.pending = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const uint64_t handle = *open[i];
+        *open[i] = 0;
+        if (handle) return close(api, handle);
+    }
+    return fx_sdk_submit(&s.client, api, FX_S_EVENT, 0, 0, 0);
+}
+
+int fenestra_module_entry(const FxModuleServices *base) {
+    if (!base || base->bytes != sizeof(FxServiceModule) || base->abi != FX_ABI) return 1;
+    const FxServiceModule *api = (const FxServiceModule *)base;
+    if (!api->exchange || api->service_abi != FX_SERVICE_ABI || !api->owner || !api->generation) return 2;
+    if (!s.owner) {
+        s.owner = api->owner;
+        s.generation = api->generation;
+        s.want = NONE;
+    }
+    if (api->owner != s.owner || api->generation != s.generation) return 3;
+    if (api->event == FX_EVENT_STOP || s.stopping) return stop(api) == FX_OK ? 0 : 4;
+    if (s.client.pending) {
+        /* the exchange is written again by submit() */
+        static FxServiceReply reply;
+        const FxResult rc = fx_sdk_take(&s.client, api, &reply);
+        if (rc == FX_BUSY) return 0;
+        if (rc != FX_OK || !consume(&reply)) return 5;
+    }
+    return submit(api) == FX_OK ? 0 : 6;
+}

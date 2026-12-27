@@ -1,0 +1,439 @@
+/* The real entry against a make-believe menu, card and camera service. Needs the SDK headers; without them only the
+ * other tests of this folder say something. */
+#include <stdio.h>
+#if !__has_include("port_color_lut.h")
+int main(void) { puts("skipped: SDK with port_color_lut.h required"); return 0; }
+#else
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../module.c"
+#define same same_in_cube
+#include "../cube.c"
+#undef same
+#define same same_in_recipes
+#define is_space is_space_in_recipes
+#include "../recipes.c"
+#undef same
+
+enum { MENU_TOKEN = 51, ROW = 7, FILES_TOKEN = 60, LUT_TOKEN = 89 };
+static FxServiceExchange ex;
+static FxServiceModule api;
+#define Q ex.request
+
+/* ---- card ---- */
+static struct { char name[64]; char *data; size_t size; } card[8];
+static unsigned files_on_card, opens;
+static int open_file = -1, files_bound;
+static size_t file_at;
+static char *put_file(const char *name, const char *data) {
+    unsigned i = 0;
+    while (i < files_on_card && strcmp(card[i].name + 5, name)) ++i;
+    if (i == files_on_card) ++files_on_card;
+    snprintf(card[i].name, sizeof(card[i].name), "LUTS\\%s", name);
+    free(card[i].data);
+    card[i].size = strlen(data);
+    card[i].data = malloc(card[i].size + 1);
+    return strcpy(card[i].data, data);
+}
+static void put_cube(const char *name, int n, double gain) {
+    char *text = malloc((size_t)(n * n * n + 1) * 40), *o = text + snprintf(text, 40, "LUT_3D_SIZE %d\n", n);
+    for (int i = 0; i < n * n * n; ++i)
+        o += snprintf(o, 40, "%.6f %.6f %.6f\n", gain * (i % n) / (n - 1), gain * (i / n % n) / (n - 1), gain * (i / n / n) / (n - 1));
+    put_file(name, text);
+    free(text);
+}
+
+/* ---- camera ---- */
+static uint8_t table[33 * 33 * 33 * 6], in_use[sizeof(table)];
+static uint32_t staged, want_bytes, use_bytes, use_crc, lut_bound, menu_bound, commits, swap;
+static ColorLutStatus cam;
+
+/* ---- menu ---- */
+static char shown[FX_Z63_MENU2_LIST_MAX][64];
+static uint32_t shown_rows, selected;
+static uint32_t events[8], event_count;
+static int waiting;     /* the module asked for an event and there was none */
+static void press(uint32_t row) { events[event_count++] = row; waiting = 0; }
+
+static uint32_t fail_op, fail_result, fail_times;   /* the request to refuse, 0: none */
+static int refused(uint32_t op) {
+    if (fail_op != op || !fail_times) return 0;
+    --fail_times;
+    return 1;
+}
+enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT };
+
+static uint32_t answer(FxServiceReply *a) {
+    const uint32_t op = (uint32_t)Q.arg[0];
+    assert(Q.operation == FX_S_PLATFORM && Q.bytes <= FX_SERVICE_BYTES);
+    if (op == FX_BIND_OPEN) {
+        if (!strcmp((char *)Q.data, "z63.menu")) { assert(!menu_bound); menu_bound = 1; a->value[0] = MENU_TOKEN; return FX_OK; }
+        if (!strcmp((char *)Q.data, "z63.file")) {
+            if (refused(OP_FILES)) return fail_result;
+            assert(!files_bound && Q.arg[1] == 1);
+            files_bound = 1;
+            a->value[0] = FILES_TOKEN;
+            return FX_OK;
+        }
+        assert(!strcmp((char *)Q.data, COLOR_LUT_NAME) && Q.arg[1] == COLOR_LUT_VERSION && !lut_bound);
+        if (refused(OP_LUT)) return fail_result;
+        lut_bound = 1;
+        a->value[0] = LUT_TOKEN;
+        return FX_OK;
+    }
+    if (op == FX_BIND_CLOSE) {
+        if (Q.arg[1] == LUT_TOKEN) {
+            assert(lut_bound);
+            lut_bound = use_bytes = staged = want_bytes = cam.active_grid = 0;
+            return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
+        }
+        if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
+        assert(Q.arg[1] == MENU_TOKEN && menu_bound);
+        menu_bound = 0;
+        return FX_OK;
+    }
+    assert(op == FX_BIND_CALL);
+    if (Q.arg[1] == MENU_TOKEN) {
+        switch (Q.arg[2]) {
+        case FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_REGISTER: {
+            FxZ63Menu2Row row;
+            memcpy(&row, Q.data, sizeof(row));
+            assert(Q.bytes == sizeof(row) && row.size == sizeof(row) && row.control == FX_Z63_MENU2_CONTROL_LIST && row.visible);
+            a->value[0] = ROW;
+            return FX_OK;
+        }
+        case FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_LIST_SET: {
+            FxZ63Menu2ListChunk c;
+            assert(Q.bytes == sizeof(c));
+            memcpy(&c, Q.data, sizeof(c));
+            if (refused(OP_LIST)) return fail_result;
+            assert(c.handle == ROW && !c.reserved && c.total <= 65 && c.count <= 12 && c.offset + c.count <= c.total);
+            for (uint32_t i = 0; i < c.count; ++i) {
+                char *o = shown[c.offset + i];
+                assert(!c.labels[i][23]);
+                for (uint32_t k = 0; k < 24; ++k) o[k] = (char)c.labels[i][k];
+            }
+            shown_rows = c.total;
+            selected = c.selected;
+            return FX_OK;
+        }
+        default: {
+            assert(Q.arg[2] == (FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_EVENT) && Q.bytes == 8);
+            if (!event_count) { waiting = 1; return FX_EMPTY; }
+            const FxZ63Menu2Event e = {ROW, 1, events[0], 0};
+            memmove(events, events + 1, sizeof(events) - sizeof(events[0]));
+            --event_count;
+            memcpy(a->data, &e, sizeof(e));
+            a->bytes = sizeof(e);
+            return FX_OK;
+        }
+        }
+    }
+    if (Q.arg[1] == FILES_TOKEN) {
+        FxFileRequest f;
+        assert(files_bound && Q.bytes == sizeof(f));
+        memcpy(&f, Q.data, sizeof(f));
+        if (Q.arg[2] == FX_FILE_OPEN) {
+            assert(open_file < 0 && f.mode == FX_FILE_READ_ONLY && memchr(f.name, 0, sizeof(f.name)));
+            ++opens;
+            if (refused(OP_OPEN)) return fail_result;
+            for (unsigned i = 0; i < files_on_card; ++i) if (!strcmp(card[i].name, f.name)) open_file = (int)i;
+            if (open_file < 0) return FX_EMPTY;
+            file_at = 0;
+            a->value[0] = 3;
+            return FX_OK;
+        }
+        assert(open_file >= 0 && f.handle == 3);
+        if (Q.arg[2] == FX_FILE_CLOSE) { open_file = -1; return FX_OK; }
+        assert(Q.arg[2] == FX_FILE_READ && f.bytes == FX_SERVICE_BYTES);
+        if (refused(OP_READ)) return fail_result;
+        size_t n = card[open_file].size - file_at;
+        if (n > FX_SERVICE_BYTES) n = FX_SERVICE_BYTES;
+        memcpy(a->data, card[open_file].data + file_at, n);
+        file_at += n;
+        a->bytes = (uint32_t)n;
+        return FX_OK;
+    }
+    assert(Q.arg[1] == LUT_TOKEN && lut_bound);
+    if (Q.arg[2] == COLOR_LUT_STAGE_BEGIN) {
+        ColorLutBegin b;
+        assert(Q.bytes == sizeof(b));
+        memcpy(&b, Q.data, sizeof(b));
+        if (refused(OP_BEGIN)) return fail_result;
+        assert(b.kind == COLOR_LUT_KIND_3D_YCC && b.domain == COLOR_LUT_DOMAIN_PHOTO && !b.reserved);
+        assert(b.grid >= 2 && b.grid <= 33 && b.bytes == b.grid * b.grid * b.grid * 6);
+        want_bytes = b.bytes;
+        staged = 0;
+        swap = b.flags;
+        cam.kinds = b.grid;     /* for COMMIT below */
+    } else if (Q.arg[2] == COLOR_LUT_STAGE_CHUNK) {
+        ColorLutChunk c;
+        assert(Q.bytes > 8 && Q.bytes <= sizeof(c));
+        memcpy(&c, Q.data, Q.bytes);
+        if (refused(OP_CHUNK)) return fail_result;
+        assert(c.bytes == Q.bytes - 8 && c.offset == staged && staged + c.bytes <= want_bytes && c.bytes % 6 == 0);
+        memcpy(table + staged, c.data, c.bytes);
+        staged += c.bytes;
+        return FX_OK;
+    } else if (Q.arg[2] == COLOR_LUT_COMMIT) {
+        ColorLutCommit c;
+        assert(Q.bytes == sizeof(c));
+        memcpy(&c, Q.data, sizeof(c));
+        if (refused(OP_COMMIT)) return fail_result;
+        assert(staged == want_bytes && !c.reserved && c.crc32 == crc32(0, table, staged));
+        memcpy(in_use, table, staged);
+        use_bytes = staged;
+        use_crc = c.crc32;
+        cam.active_grid = cam.kinds;
+        cam.active_crc32 = c.crc32;
+        ++commits;
+    } else {
+        assert(Q.arg[2] == COLOR_LUT_QUERY && !Q.bytes);
+        if (refused(OP_QUERY)) return fail_result;
+    }
+    memcpy(a->data, &cam, sizeof(cam));
+    a->bytes = sizeof(cam);
+    return FX_OK;
+}
+
+static unsigned steps;
+static int step(void) {
+    const uint32_t sequence = Q.sequence;
+    const int rc = fenestra_module_entry(&api.base);
+    if (rc) return rc;
+    assert(Q.sequence == sequence + 1 && Q.generation == api.generation);
+    if (Q.operation != FX_S_PLATFORM) return -1;
+    FxServiceReply a = {.sequence = Q.sequence};
+    a.result = answer(&a);
+    ex.reply = a;
+    ++steps;
+    return 0;
+}
+static int run(void) {
+    for (int i = 0; i < 40000; ++i) {
+        const int rc = step();
+        if (rc) return rc;
+        if (waiting && s.want == NONE && !event_count) return 0;
+        waiting = 0;
+    }
+    assert(!"does not come to rest");
+    return -2;
+}
+static void start(void) {
+    memset(&s, 0, sizeof(s));
+    memset(&ex, 0, sizeof(ex));
+    memset(&cam, 0, sizeof(cam));
+    lut_bound = menu_bound = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
+    open_file = -1;
+    waiting = 0;
+    api = (FxServiceModule){.base = {.bytes = sizeof(api), .abi = FX_ABI}, .service_abi = FX_SERVICE_ABI,
+                            .owner = 3, .generation = 4, .exchange = &ex, .event = FX_EVENT_TICK};
+    assert(!run() && menu_bound && shown_rows == 2 && !strcmp(shown[0], "* Off") && !strcmp(shown[1], "  Load list"));
+    assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
+}
+static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
+static void expect(uint32_t row, const char *text) {
+    if (strcmp(shown[row], text)) { printf("row %u: \"%s\", expected \"%s\"\n", row, shown[row], text); assert(0); }
+}
+static void fail(uint32_t op, uint32_t result, uint32_t times) { fail_op = op; fail_result = result; fail_times = times; }
+
+static void check_table(const LutRaw *base, const LutRaw *style, int shadow) {
+    static uint8_t want[sizeof(table)];
+    const LutRecipe q = {.base = base, .style = style, .base_strength = 100, .style_strength = 50, .shadow = shadow};
+    LutBake b;
+    assert(lut_bake_begin(&b, &q) == LUT_OK);
+    const uint32_t n = b.grid * b.grid * b.grid;
+    lut_bake_nodes(&b, 0, n, want);
+    assert(use_bytes == n * 6 && !memcmp(want, in_use, use_bytes) && lut_bound);
+}
+
+int main(void) {
+    static LutRaw one, two;
+    static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n"
+                               "[Tones]\nshadow=-3\n[Gone]\nbase=GONE.CUBE\n[Broken]\nstyle=BAD.CUBE\n[Swapped]\nbase=TWO.CUBE\nstyle=ONE.CUBE\nstyle_strength=50\n";
+    enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, RELOAD, COUNTS };
+    start();
+    pick(1);
+    expect(0, "* Off (no RECIPES.TXT)");
+    put_file("RECIPES.TXT", "[a]\nshadow=9\n");
+    pick(1);
+    expect(0, "* Off (list line 2)");
+    assert(shown_rows == 2);
+    put_file("RECIPES.TXT", list);
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_cube("TWO.CUBE", 33, 0.5);
+    put_file("BAD.CUBE", "LUT_3D_SIZE 2\n0 0 0\nx\n");
+    pick(1);
+    assert(shown_rows == 10 && !lut_bound && !commits);
+    expect(0, "* Off");
+    expect(BOTH, "  Both");
+    expect(RELOAD, "  Reload list");
+    expect(COUNTS, "  Status");
+
+    LutParser p;
+    for (int i = 0; i < 2; ++i) for (unsigned f = 0; f < files_on_card; ++f) if (!strcmp(card[f].name, i ? "LUTS\\TWO.CUBE" : "LUTS\\ONE.CUBE")) {
+        (void)lut_parse_begin(&p, i ? &two : &one);
+        (void)lut_parse_feed(&p, card[f].data, card[f].size);
+        assert(lut_parse_end(&p) == LUT_OK);
+    }
+    pick(ONE_);
+    expect(0, "  Off");
+    expect(ONE_, "* One");
+    assert(selected == ONE_);
+    check_table(&one, 0, 0);
+    /* the file that is already there is not read again, whatever its place in the recipe */
+    opens = 0;
+    pick(BOTH);
+    assert(opens == 1);
+    check_table(&one, &two, 0);
+    pick(SWAPPED);
+    assert(opens == 1);
+    check_table(&two, &one, 0);
+    pick(TONES);
+    assert(opens == 1);
+    check_table(0, 0, -3);
+    pick(ONE_);
+    assert(opens == 1 && commits == 5);
+
+    /* a recipe that fails leaves the one in use alone */
+    pick(GONE);
+    expect(0, "  Off (no cube file)");
+    expect(ONE_, "* One");
+    expect(GONE, "! Gone");
+    check_table(&one, 0, 0);
+    pick(BROKEN);
+    expect(0, "  Off (cube line 3)");
+    put_file("BAD.CUBE", "LUT_3D_SIZE 2\n0 0 0\n");
+    pick(BROKEN);
+    expect(0, "  Off (cube too short)");
+    put_file("BAD.CUBE", "LUT_1D_SIZE 2\n0 0 0\n");
+    pick(BROKEN);
+    expect(0, "  Off (cube not usable)");
+    check_table(&one, 0, 0);
+    /* a failed file is complete after it was repaired, and a slot with a failed file is never used */
+    pick(BOTH);
+    check_table(&one, &two, 0);
+    put_cube("BAD.CUBE", 5, 0.3);
+    pick(BROKEN);
+    expect(BROKEN, "* Broken");
+    assert(use_bytes == 5 * 5 * 5 * 6);
+    pick(BOTH);
+
+    static const struct { uint32_t op, result; const char *text; } wrong[] = {
+        {OP_FILES, FX_CAPABILITY, "  Off (card error)"}, {OP_READ, FX_IO, "  Off (card error)"},
+        {OP_BEGIN, FX_BUDGET, "  Off (no memory)"}, {OP_BEGIN, FX_STATE, "  Off (not installed)"},
+        {OP_CHUNK, FX_INTEGRITY, "  Off (failed)"}, {OP_COMMIT, FX_INTEGRITY, "  Off (failed)"},
+        {OP_CHUNK, FX_BUSY, "  Off (camera busy)"}};
+    for (unsigned i = 0; i < sizeof(wrong) / sizeof(*wrong); ++i) {
+        put_file("BAD.CUBE", "x");
+        s.cube[0].grid = s.cube[1].grid = 0;
+        pick(BOTH);
+        fail(wrong[i].op, wrong[i].result, TRIES + 1);
+        s.cube[0].grid = s.cube[1].grid = 0;
+        pick(ONE_);
+        expect(0, wrong[i].text);
+        expect(ONE_, "! One");
+        expect(BOTH, "* Both");
+        check_table(&one, &two, 0);
+        fail(0, 0, 0);
+    }
+    /* busy for a while is not an error, and nothing is sent twice */
+    static const uint32_t busy[] = {OP_FILES, OP_OPEN, OP_READ, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_LIST};
+    for (unsigned i = 0; i < sizeof(busy) / sizeof(*busy); ++i) {
+        s.cube[0].grid = s.cube[1].grid = 0;
+        fail(busy[i], FX_BUSY, 60);
+        pick(i & 1 ? ONE_ : BOTH);
+        assert(!fail_times);
+        expect(0, "  Off");
+        if (i & 1) check_table(&one, 0, 0);
+        else check_table(&one, &two, 0);
+    }
+
+    /* status, with a recipe and without */
+    cam.applied = 1234;
+    cam.skipped = 5;
+    cam.last_size = 5568 | 3712u << 16;
+    cam.last_us = 850999;
+    pick(COUNTS);
+    expect(COUNTS, "  Done 1234, skipped 5");
+    expect(COUNTS + 1, "  5568x3712 850ms");
+    cam.skip = COLOR_LUT_SKIP_FORMAT;
+    cam.last_format = 3 | 2u << 16;
+    pick(COUNTS + 1);
+    expect(COUNTS + 1, "  format 3/2");
+    cam.skip = COLOR_LUT_SKIP_SIZE;
+    cam.applied = cam.skipped = 4000000000u;
+    pick(COUNTS);
+    expect(COUNTS + 1, "  size 5568x3712");
+    assert(lut_bound);
+    pick(0);
+    expect(0, "* Off");
+    assert(!lut_bound && !use_bytes && !selected);
+    pick(COUNTS);
+    assert(!lut_bound);
+
+    /* of several quick choices only the last one is done */
+    const uint32_t before = commits;
+    press(ONE_); press(TONES); press(0); press(BOTH);
+    assert(!run() && commits == before + 1);
+    check_table(&one, &two, 0);
+    pick(60);                                   /* a row that is not there */
+    expect(BOTH, "* Both");
+
+    /* the camera let go of the table */
+    fail(OP_QUERY, FX_STALE, 1);
+    pick(COUNTS);
+    expect(0, "* Off (failed)");
+    assert(!lut_bound);
+    fail(OP_LUT, FX_STATE, 1);
+    pick(ONE_);
+    expect(0, "* Off (not installed)");
+    assert(!lut_bound);
+    pick(ONE_);
+    expect(ONE_, "* One");
+
+    /* a new list: back to the camera's colours, files are read again */
+    put_file("RECIPES.TXT", "chroma=crcb\n[New]\nbase=ONE.CUBE\n");
+    put_cube("ONE.CUBE", 9, 0.4);
+    pick(RELOAD);
+    assert(shown_rows == 5 && !lut_bound && !use_bytes);
+    pick(1);
+    assert(use_bytes == 9 * 9 * 9 * 6 && swap == COLOR_LUT_SWAP_CHROMA);
+    char many[1200] = "";
+    for (int i = 0; i < RECIPE_MAX; ++i) snprintf(many + strlen(many), 40, "[R%d]\nshadow=1\n", i);
+    put_file("RECIPES.TXT", many);
+    pick(2);
+    assert(shown_rows == RECIPE_MAX + 4);
+    expect(RECIPE_MAX, "  R31");
+    pick(RECIPE_MAX);
+    expect(RECIPE_MAX, "* R31");
+
+    /* STOP at any moment closes everything the module knows of. The answer to an open may be lost, the Port takes that back */
+    put_file("RECIPES.TXT", list);
+    for (unsigned at = 0; at < 1500; at += at < 60 ? 1 : 37) {
+        start();
+        press(1);
+        assert(!run());
+        press(BOTH);
+        for (unsigned i = 0; i < at; ++i) assert(!step());
+        const int opening = Q.arg[0] == FX_BIND_OPEN;
+        api.event = FX_EVENT_STOP;
+        if (at & 1) ex.reply.sequence = 0;      /* the last answer got lost */
+        int rc = 0;
+        for (int i = 0; i < 5 && !rc; ++i) rc = step();
+        assert(rc == -1 && !menu_bound && lut_bound + (uint32_t)files_bound <= (uint32_t)opening);
+    }
+
+    start();
+    fail(OP_LIST, FX_STALE, 1);
+    press(1);
+    assert(run() == 5);                         /* no menu: leave, the Port cleans up */
+    start();
+    api.generation = 9;
+    assert(fenestra_module_entry(&api.base) == 3);
+    assert(fenestra_module_entry(0) == 1);
+    printf("%u requests\n", steps);
+    return 0;
+}
+#endif
