@@ -16,6 +16,7 @@
 enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS = 250, QUIET_MS = 3000 };     /* QUIET: nothing is written while photos are taken */
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 6 };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
+enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
 #define ALREADY_THERE 0x80000002u           /* the camera's answer when a new file has the name of an old one */
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
@@ -60,6 +61,8 @@ static struct {
     uint32_t from;                          /* the next entry to ask for */
     uint64_t asked, grown;                  /* ms: the last time, and the last time that there was something */
     enum LogView log_view, wrong;           /* why it is off; what went wrong while saving */
+    uint64_t started;                       /* ms: the start, then the last time that the list was read by itself */
+    uint32_t begun;                         /* how often that was */
     uint32_t save_tries, no_card, mark;     /* mark: begin with the UTF-8 mark */
     uint32_t saves;                         /* the number of the last log file that is known */
     uint64_t imenu, rowed;                  /* the row of the i menu, and ms: its last answer */
@@ -398,6 +401,16 @@ static void choose(uint32_t row) {
     }
     if (s.job == RECIPE) show_list();           /* show the mark first */
     else next();
+}
+
+/* The list without being asked for it, so that the menu and the third row have it from the beginning. Nothing is put
+ * into use. A card that is not ready yet gets another try; after the user has loaded a list this has no more to do. */
+static int load_at_start(void) {
+    if (s.begun >= START_TRIES || s.lists != s.begun || s.now - s.started < START_MS) return 0;
+    if (s.begun && s.note != NO_LIST && s.note != CARD && s.note != BUSY && s.note != FAILED) return 0;
+    s.started = s.now;
+    ++s.begun;
+    return 1;
 }
 
 /* ---- table ---- */
@@ -828,6 +841,7 @@ static int consume(const FxServiceReply *reply) {
         s.old_list = 0;
         /* the menu has moved its own mark to the choice that was ignored */
         if (s.ignored) { s.ignored = 0; s.phase = LIST; s.list_at = 0; return 1; }
+        if (s.want == NONE && load_at_start()) s.want = load_row();
         /* only the last of several quick choices counts */
         if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
         else if (!s.row_turn && row_next()) { s.row_turn = 1u; return 1; }      /* then the others have their turn */
@@ -983,6 +997,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         s.owner = api->owner;
         s.generation = api->generation;
         s.want = NONE;
+        s.started = api->time_ms;
         s.fast = 1u;
         s.floats = api->capabilities & FX_SDK_SIMD ? 1u : 0u;
         live_as_usual();

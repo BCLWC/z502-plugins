@@ -441,6 +441,7 @@ static void start(void) {
                             .owner = 3, .generation = 4, .exchange = &ex, .event = FX_EVENT_TICK, .capabilities = FX_SDK_SIMD};
     assert(!run() && menu_bound && shown_rows == 2 && !strcmp(shown[0], "* Off") && !strcmp(shown[1], "  Load list"));
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
+    s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
     s.fast = s.live = 0;        /* the exact mode, but for fast_mode() */
 }
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
@@ -741,6 +742,66 @@ static unsigned count_of(const char *what) {
     return n;
 }
 static unsigned entries(void) { assert(count_of("\xef\xbb\xbfphoto,start_ms") == count_of("photo,start_ms")); return count_of("\n") - count_of("photo,start_ms"); }
+/* the list is there soon after the start, and nothing is in use */
+static void by_itself(void) {
+    static const char list[] = "[One]\nshadow=1\n[Dark]\nshadow=4\n";
+    start();
+    put_file("RECIPES.TXT", list);
+    imenu_no = FX_OK;
+    s.no_row = 0;
+    s.begun = 0; s.started = api.time_ms;
+    rest(START_MS - 200);
+    assert(!opens && shown_rows == 2);
+    rest(400);
+    assert(opens == 1 && shown_rows == 1 + 2 + EXTRA && !commits && !lut_bound && !files_bound);
+    expect(0, "* Off");
+    expect(1, "  One");
+    rest(3000);
+    assert(imenu.total == 3 && !imenu.active && opens == 1);
+    rest(20000);
+    assert(opens == 1);
+    pick(1);
+    assert(commits == 1);
+
+    /* no card yet: again, and it is there. Not for ever */
+    start();
+    put_file("RECIPES.TXT", list);
+    s.begun = 0; s.started = api.time_ms;
+    fail(OP_OPEN, FX_IO, 1);
+    rest(START_MS + 200);
+    expect(0, "* Off (card error)");
+    assert(opens == 1);
+    rest(START_MS + 200);
+    assert(opens == 2 && shown_rows == 1 + 2 + EXTRA);
+    expect(0, "* Off");
+    start();
+    s.begun = 0; s.started = api.time_ms;
+    fail(OP_OPEN, FX_EMPTY, 99);
+    rest(30000);
+    expect(0, "* Off (no RECIPES.TXT)");
+    assert(opens == START_TRIES);
+    fail_times = 0;
+    pick(1);
+    assert(shown_rows == 1 + 2 + EXTRA);
+
+    /* a list that is wrong stays wrong; the user was faster: not a second time */
+    start();
+    put_file("RECIPES.TXT", "[One]\nwhat=1\n");
+    s.begun = 0; s.started = api.time_ms;
+    rest(30000);
+    assert(opens == 1);
+    start();
+    put_file("RECIPES.TXT", list);
+    s.begun = 0; s.started = api.time_ms;
+    pick(1);
+    pick(2);
+    const uint32_t had = commits;
+    rest(30000);
+    assert(opens == 1 && commits == had && use_bytes);
+    imenu_no = FX_ARGUMENT;
+    while (files_on_card) { free(card[--files_on_card].data); card[files_on_card].data = 0; }     /* the others begin without */
+}
+
 static void shots(unsigned n, uint32_t every) { while (n--) { photo(); rest(every); } }
 
 static void logs(void) {
@@ -969,6 +1030,7 @@ int main(void) {
     static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n"
                                "[Tones]\nshadow=-3\n[Gone]\nbase=GONE.CUBE\n[Broken]\nstyle=BAD.CUBE\n[Swapped]\nbase=TWO.CUBE\nstyle=ONE.CUBE\nstyle_strength=50\n";
     enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, MODE_, LIVE_, RELOAD, COUNTS, LOG_ = COUNTS + 2 };
+    by_itself();
     start();
     pick(1);
     expect(0, "* Off (no RECIPES.TXT)");
