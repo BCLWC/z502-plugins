@@ -211,13 +211,13 @@ class PluginLocalTests(unittest.TestCase):
 
 
 directories = sorted(p.parent for p in (ROOT / "plugins").glob("*/plugin.json"))
-WAV_CASES = ("cycle", "folder_scan", "empty_and_rescan", "paginated_many", "formats_pcm_float",
-             "rates", "truncated", "bad_wav", "busy", "unavailable", "publish_refused",
-             "query_mismatch", "query_refused", "preview_refused", "invalid_event", "stale",
-             "stopping", "bad_api", "retry_limit", "close_error", "volume", "silent_sound",
-             "cfg_persist", "restore_by_name_hash", "restore_legacy_slot", "restore_with_silent",
-             "restore_silent_only", "restore_failure_keeps", "cfg_no_bind", "cfg_corrupt",
-             "cfg_short", "cfg_bad_value", "cfg_failure_not_saved", "cfg_read_close_error",
+WAV_CASES = ("cycle", "busy", "bad_wav", "bad_data", "rates", "truncated", "oversize", "unavailable",
+             "publish_refused", "query_mismatch", "query_refused", "preview_refused", "invalid_event",
+             "stale", "stopping", "bad_api", "retry_limit", "close_error", "eight", "volume",
+             "manifest", "manifest_bad_name", "manifest_duplicate", "manifest_nine", "manifest_too_long",
+             "short_dir", "silent_sound", "cfg_persist", "cfg_no_bind", "cfg_failure_not_saved",
+             "cfg_corrupt", "cfg_short", "cfg_bad_value", "restore_active", "restore_with_silent",
+             "restore_silent_only", "restore_failure_keeps", "cfg_read_close_error",
              "cfg_write_open", "cfg_write_short", "cfg_write_io", "cfg_write_close")
 for directory in directories:
     descriptor = json.loads((directory / "plugin.json").read_bytes())
