@@ -21,6 +21,23 @@ static uint32_t g_extra_bird_added = 0u;
 static uint32_t g_apply_ticks_left = 0u;
 static uint32_t g_apply_slot = 0u;
 static char g_apply_target[AF_MODELS_NAME_BYTES];
+/* Binding rules of Core and the Port: opening a name that is still leased gives the old handle back,
+ * and turning the master switch off ends the service behind it. */
+static uint32_t g_master = 1u, g_svc_leased = 0u, g_svc_bound = 0u;
+static uint32_t g_svc_opens = 0u, g_svc_closes = 0u, g_not_ready = 0u;
+static uint32_t g_selected[AF_MODELS_SLOTS];
+static uint64_t g_time = 0u;
+
+static void set_master(uint32_t on) {
+    g_master = on;
+    if (on) return;
+    g_svc_bound = 0u;
+    g_apply_ticks_left = 0u;
+    for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) {
+        g_svc_status.state[s] = AF_MODELS_STOCK;
+        g_svc_status.effective_name[s][0] = '\0';
+    }
+}
 
 typedef struct { uint32_t handle, value; } MockEv;
 static MockEv g_ev_queue[8];
@@ -39,11 +56,27 @@ static void handle_request(void) {
         const char *name = (const char *)q->data;
         if (strcmp(name, FX_Z63_MENU_BINDING) == 0) { a->result = FX_OK; a->value[0] = g_menu_h; }
         else if (strcmp(name, Z502_CFG_BINDING) == 0) { a->result = FX_OK; a->value[0] = g_cfg_h; }
-        else if (strcmp(name, AF_MODELS_NAME) == 0) { a->result = FX_OK; a->value[0] = g_svc_h; }
+        else if (strcmp(name, AF_MODELS_NAME) == 0) {
+            if (!g_svc_leased) {
+                if (!g_master) { a->result = FX_INTERRUPTED; return; }
+                g_svc_leased = g_svc_bound = 1u;
+                ++g_svc_h;
+                ++g_svc_opens;
+            }
+            a->result = FX_OK; a->value[0] = g_svc_h;
+        }
         else a->result = FX_CAPABILITY;
         return;
     }
-    if (q->operation == FX_S_PLATFORM && q->arg[0] == FX_BIND_CLOSE) { a->result = FX_OK; return; }
+    if (q->operation == FX_S_PLATFORM && q->arg[0] == FX_BIND_CLOSE) {
+        if (q->arg[1] == g_svc_h) {
+            assert(g_svc_leased);
+            g_svc_leased = g_svc_bound = 0u;
+            ++g_svc_closes;
+        }
+        a->result = FX_OK;
+        return;
+    }
     if (q->operation == FX_S_EVENT) { a->result = FX_OK; return; }
     if (q->operation == FX_S_PLATFORM && q->arg[0] == FX_BIND_CALL) {
         const uint64_t h = q->arg[1];
@@ -51,7 +84,14 @@ static void handle_request(void) {
         if (h == g_menu_h) {
             const uint32_t cmd = op & 0xffu;
             if (cmd == FX_Z63_MENU2_REGISTER) { a->result = FX_OK; a->value[0] = g_next_row++; return; }
-            if (cmd == FX_Z63_MENU2_LIST_SET) { g_list_updates++; a->result = FX_OK; return; }
+            if (cmd == FX_Z63_MENU2_LIST_SET) {
+                FxZ63Menu2ListChunk chunk;
+                assert(q->bytes == sizeof(chunk));
+                memcpy(&chunk, q->data, sizeof(chunk));
+                assert(chunk.handle >= 10u && chunk.handle < 10u + AF_MODELS_SLOTS);
+                g_selected[chunk.handle - 10u] = chunk.selected;
+                g_list_updates++; a->result = FX_OK; return;
+            }
             if (cmd == FX_Z63_MENU2_EVENT) {
                 FxZ63MenuHandle mh;
                 assert(q->bytes == sizeof(mh));
@@ -92,6 +132,9 @@ static void handle_request(void) {
             if (op == FX_FILE_CLOSE) { a->result = FX_OK; return; }
         }
         if (h == g_svc_h) {
+            assert(g_svc_leased);
+            if (!g_master) { a->result = FX_INTERRUPTED; return; }
+            if (!g_svc_bound) { a->result = FX_STALE; return; }
             if (op == AF_MODELS_SCAN) {
                 g_scan_calls++;
                 AfModelsScanSummary sum;
@@ -125,6 +168,12 @@ static void handle_request(void) {
                 AfModelsApplyRequest req;
                 memcpy(&req, q->data, sizeof(req));
                 g_apply_calls++;
+                if (g_not_ready) {
+                    --g_not_ready;
+                    g_svc_status.state[req.slot] = AF_MODELS_NOT_READY;
+                    memcpy(a->data, &g_svc_status, sizeof(g_svc_status));
+                    a->bytes = sizeof(g_svc_status); a->result = FX_STATE; return;
+                }
                 g_apply_slot = req.slot;
                 strcpy(g_apply_target, req.filename);
                 g_apply_ticks_left = 1u;
@@ -164,12 +213,116 @@ static void pump(uint32_t steps, uint32_t event) {
     api.event = event;
     api.exchange = &g_ex;
     for (uint32_t i = 0u; i < steps; ++i) {
+        api.time_ms = g_time += 10u;
         assert(fenestra_module_entry(&api.base) == 0);
         if (g_ex.request.sequence != g_ex.reply.sequence) {
             g_pending = 1;
             handle_request();
         }
     }
+}
+
+static void reboot(void) {
+    pump(10u, FX_EVENT_STOP);
+    assert(!g_svc_leased);
+    memset(&st, 0, sizeof(st));
+    memset(&g_ex, 0, sizeof(g_ex));
+    memset(&g_svc_status, 0, sizeof(g_svc_status));
+    for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) g_svc_status.state[s] = AF_MODELS_STOCK;
+    g_next_row = 10u;
+    g_time = 0u;
+}
+
+static void expect_saved(const char *bird, const char *animal) {
+    char names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
+    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, names));
+    assert(strcmp(names[0], bird) == 0 && strcmp(names[1], animal) == 0);
+}
+
+/* The master switch goes off and on while a model is in use. */
+static void test_master_switch(void) {
+    assert(g_selected[1] == 1u);
+    const uint32_t writes = g_cfg_writes, scans = g_scan_calls;
+    set_master(0u);
+    pump(500u, FX_EVENT_TICK);
+    assert(!g_svc_leased && g_selected[1] == 0u); /* the menu no longer claims the model */
+    set_master(1u);
+    pump(500u, FX_EVENT_TICK);
+    assert(g_svc_bound && g_selected[1] == 0u);
+    assert(g_cfg_writes == writes && g_scan_calls == scans); /* the saved choice stays */
+    expect_saved("", "ANIMAL_OPT.BIN");
+    push_ev(st.handles[0], 1u);
+    pump(40u, FX_EVENT_TICK);
+    assert(strcmp(g_svc_status.effective_name[0], "BIRD_V4.BIN") == 0 && g_selected[0] == 1u);
+    expect_saved("BIRD_V4.BIN", "ANIMAL_OPT.BIN");
+
+    /* Off and on again before the plugin looked: the first choice must still arrive. */
+    pump(250u, FX_EVENT_TICK);
+    while (st.refresh_due < g_time + 1000u) pump(1u, FX_EVENT_TICK);
+    set_master(0u);
+    set_master(1u);
+    push_ev(st.handles[0], 2u);
+    pump(60u, FX_EVENT_TICK);
+    assert(strcmp(g_svc_status.effective_name[0], "BIRD_V5.BIN") == 0 && g_selected[0] == 2u);
+
+    /* The same for a new scan. */
+    while (st.refresh_due < g_time + 1000u) pump(1u, FX_EVENT_TICK);
+    set_master(0u);
+    set_master(1u);
+    const uint32_t before = g_scan_calls;
+    push_ev(st.handles[0], 1u + st.slot_count[0]);
+    pump(500u, FX_EVENT_TICK);
+    assert(g_scan_calls == before + 1u && st.slot_count[0] == 2u && g_selected[0] == 0u);
+}
+
+/* The camera loads its stock models again: the menu must say so, the saved choice stays. */
+static void test_camera_reload(void) {
+    push_ev(st.handles[0], 1u);
+    pump(40u, FX_EVENT_TICK);
+    assert(g_selected[0] == 1u);
+    const uint32_t writes = g_cfg_writes;
+    g_svc_status.state[0] = AF_MODELS_RESTORED;
+    g_svc_status.effective_name[0][0] = '\0';
+    pump(250u, FX_EVENT_TICK);
+    assert(g_selected[0] == 0u && g_cfg_writes == writes);
+    expect_saved("BIRD_V4.BIN", "ANIMAL_OPT.BIN");
+    const uint32_t updates = g_list_updates;
+    pump(1000u, FX_EVENT_TICK);
+    assert(g_list_updates == updates); /* nothing changed, nothing drawn */
+}
+
+/* Started with the master switch off: restores the saved models once it is on. */
+static void test_boot_master_off(void) {
+    set_master(0u);
+    reboot();
+    const uint32_t applies = g_apply_calls;
+    pump(300u, FX_EVENT_TICK);
+    assert(!g_svc_leased && g_apply_calls == applies);
+    set_master(1u);
+    pump(400u, FX_EVENT_TICK);
+    assert(strcmp(g_svc_status.effective_name[0], "BIRD_V4.BIN") == 0 && g_selected[0] == 1u);
+    assert(strcmp(g_svc_status.effective_name[1], "ANIMAL_OPT.BIN") == 0 && g_selected[1] == 1u);
+}
+
+/* The subject detection is not up at the start: the saved models are tried again, a new choice wins. */
+static void test_boot_not_ready(void) {
+    reboot();
+    const uint32_t writes = g_cfg_writes, applies = g_apply_calls;
+    g_not_ready = 3u;
+    pump(100u, FX_EVENT_TICK);
+    assert(g_apply_calls == applies + 1u); /* waits between two tries */
+    pump(1500u, FX_EVENT_TICK);
+    assert(strcmp(g_svc_status.effective_name[0], "BIRD_V4.BIN") == 0);
+    assert(strcmp(g_svc_status.effective_name[1], "ANIMAL_OPT.BIN") == 0);
+    assert(g_cfg_writes == writes);
+
+    reboot();
+    g_not_ready = 1u;
+    pump(100u, FX_EVENT_TICK);
+    push_ev(st.handles[0], 2u);
+    pump(1000u, FX_EVENT_TICK);
+    assert(strcmp(g_svc_status.effective_name[0], "BIRD_V5.BIN") == 0);
+    expect_saved("BIRD_V5.BIN", "ANIMAL_OPT.BIN");
 }
 
 int main(void) {
@@ -221,7 +374,13 @@ int main(void) {
     assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, tmp));
     assert(tmp[0][0] == '\0' && strcmp(tmp[1], "ANIMAL_OPT.BIN") == 0);
 
-    /* 5. Clean stop */
+    /* 5. Lost service, camera reload, late start */
+    test_master_switch();
+    test_camera_reload();
+    test_boot_master_off();
+    test_boot_not_ready();
+
+    /* 6. Clean stop */
     pump(10u, FX_EVENT_STOP);
     printf("test_af_models_plugin PASS (scans=%u applies=%u cfg_writes=%u list_updates=%u)\n",
            g_scan_calls, g_apply_calls, g_cfg_writes, g_list_updates);

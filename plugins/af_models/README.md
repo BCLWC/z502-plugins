@@ -28,6 +28,7 @@ Nikon Z50II (C 1.03) Slot 19 (`camera.af.models` v2) 卡内动态热更新对焦
 ## 测试记录
 
 - **宿主单测**：`plugins/af_models/tests/test_af_models_plugin.c` 通过（冷启动 `AFMODEL.CFG` 恢复、多槽热切换、动态刷新发现新文件、单槽回退原厂、损坏配置拒绝）。
+- **宿主单测（服务中断）**：主开关关闭再打开、开机时主开关已关、机身自行恢复原厂模型、开机时对焦识别尚未就绪，均能恢复，且不覆盖已保存的选择。真机未验证。
 - **Port 与原厂固件校验**：`tests/z50ii_af_models_host.c` 与 7 处 IPU preimage + 5 个 Z50II C1.03 原厂 ROM PCNNP 槽位校验通过。
 - **真机实测**：待上 Z50II 真机验证 IPU 实拍追焦效果与切换延迟。
 
