@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
 FX_SDK_MENU = 0x100000
 FX_SDK_FILES = 0x040000
+FX_SDK_SIMD = 0x400000
 FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
@@ -81,18 +82,25 @@ def entry_source(spec):
     raise ValueError(f"unsupported menu kind {menu!r} (expected toggle, list, wav, or custom)")
 
 
-def plugin_sources(plugin, spec):
-    """Return additional owned C/asm source files declared by plugin.json."""
+def owned_sources(plugin, names):
     out = []
-    entry = entry_source(spec)
-    if entry is not None:
-        out.append(entry)
-    for rel in spec.get("sources", []):
+    for rel in names:
         cand = (plugin / rel).resolve()
         if not cand.is_relative_to(plugin.resolve()) or not cand.is_file():
             raise ValueError(f"invalid extra source {rel!r} in {plugin.name}/plugin.json")
         out.append(cand)
     return out
+
+
+def plugin_sources(plugin, spec):
+    """Return additional owned C/asm source files declared by plugin.json."""
+    entry = entry_source(spec)
+    return ([entry] if entry is not None else []) + owned_sources(plugin, spec.get("sources", []))
+
+
+def simd_sources(plugin, spec):
+    """Return the source files that use floating point, see --simd-source of the SDK."""
+    return owned_sources(plugin, spec.get("simd_sources", []))
 
 
 def required_services(spec):
@@ -123,6 +131,11 @@ def build(sdk, plugin):
     cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c")]
     for src in plugin_sources(plugin, spec):
         cmd.extend(["--source", str(src)])
+    simd = simd_sources(plugin, spec)
+    for src in simd:
+        cmd.extend(["--simd-source", str(src)])
+    if simd:        # the module asks for it at run time, and works without
+        cmd.extend(["--optional", hex(FX_SDK_SIMD)])
     cmd.extend(["--portable", "--id", name,
                 "--required", hex(capabilities), "--period-ms", "125",
                 "--version", spec["version"], "--feature-id", spec["feature"]])

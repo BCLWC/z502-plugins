@@ -54,6 +54,9 @@ int main(void) {
     assert(parse("live_view = on\n[a]\nshadow=1", 9) && r.live_view == 2u);
     assert(parse("live_view=off\n[a]\nshadow=1", 9) && r.live_view == 1u && parse("[a]\nshadow=1", 9) && !r.live_view);
     refuse("live_view=yes\n", 1);
+    assert(parse("mode = fast\n[a]\nshadow=1", 9) && r.mode == 2u && parse("mode=exact\n[a]\nshadow=1", 9) && r.mode == 1u);
+    assert(parse("[a]\nshadow=1", 9) && !r.mode);
+    refuse("mode=best\n", 1);
     refuse("[a]\nlive_view=on\n", 2);
     refuse("chroma=yes\n", 1);
     refuse("[a\nshadow=1", 1);

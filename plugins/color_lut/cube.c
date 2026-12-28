@@ -258,19 +258,31 @@ LutResult lut_bake_begin(LutBake *b, const LutRecipe *q) {
     return LUT_OK;
 }
 
-void lut_bake_nodes(const LutBake *b, uint32_t first, uint32_t count, uint8_t *out) {
+static void color(const LutBake *b, int64_t c[3]) {
     const LutRecipe *q = &b->recipe;
+    if (q->wb_ab || q->wb_gm) white_balance(b->gain, c);
+    if (q->highlight || q->shadow) tone(q->highlight, q->shadow, c);
+    if (q->base) mix_lut(q->base, q->base_strength, c);
+    if (q->style) mix_lut(q->style, q->style_strength, c);
+    if (q->saturation) saturate(q->saturation, c);
+    if (q->chrome || q->chrome_blue) color_chrome(q->chrome, q->chrome_blue, c);
+}
+
+void lut_bake_color(const LutBake *b, const int32_t in[3], int32_t out[3]) {
+    int64_t c[3] = {in[0], in[1], in[2]};
+    clamp3(c);
+    color(b, c);
+    clamp3(c);
+    for (int k = 0; k < 3; ++k) out[k] = (int32_t)c[k];
+}
+
+void lut_bake_nodes(const LutBake *b, uint32_t first, uint32_t count, uint8_t *out) {
     const uint32_t g = b->grid;
     for (uint32_t i = first; i < first + count; ++i) {
         const uint32_t at[3] = {i % g, i / g % g, i / g / g};
         int64_t c[3];
         for (int k = 0; k < 3; ++k) c[k] = ((int64_t)at[k] * ONE + (g - 1u) / 2u) / (g - 1u);
-        if (q->wb_ab || q->wb_gm) white_balance(b->gain, c);
-        if (q->highlight || q->shadow) tone(q->highlight, q->shadow, c);
-        if (q->base) mix_lut(q->base, q->base_strength, c);
-        if (q->style) mix_lut(q->style, q->style_strength, c);
-        if (q->saturation) saturate(q->saturation, c);
-        if (q->chrome || q->chrome_blue) color_chrome(q->chrome, q->chrome_blue, c);
+        color(b, c);
         out = put(out, q6(19595 * c[0] + 38470 * c[1] + 7471 * c[2]));
         out = put(out, 8192 + q6(-11058 * c[0] - 21710 * c[1] + 32768 * c[2]));
         out = put(out, 8192 + q6(32768 * c[0] - 27439 * c[1] - 5329 * c[2]));

@@ -1,15 +1,16 @@
 /* Menu and requests. One request for each call of the entry, the answer comes with the next call.
- * The table is computed piece by piece while it is sent, so there is no copy of it here. */
+ * Fast: the recipe becomes settings of the camera's colour hardware (grade_fit.h). Exact: a table for each pixel, which is
+ * computed piece by piece while it is sent, so there is no copy of it here. */
 #include "fenestra_sdk.h"
 #include "port_color_lut.h"
 #include "port_menu.h"
 #include "cube.h"
 #include "recipes.h"
+#include "grade_fit.h"
 
 #define FOLDER "LUTS\\"
 enum { LOOK_MS = 250, WATCH_MS = 1000 };
-enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 4 };
-enum { NODES = COLOR_LUT_CHUNK_MAX / COLOR_LUT_NODE_BYTES };
+enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 5 };
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
 _Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit the list");
@@ -17,7 +18,7 @@ _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 enum { NOT_AS_SHOWN = 2 };
 enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
-             SERVICE, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE };
+             SERVICE, FIT, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE };
 enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH };
 enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED, VIEW_ENDING };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
@@ -37,6 +38,11 @@ static struct {
     uint32_t old_list, ignored;             /* choices up to the next FX_EMPTY were made on the list before */
     uint32_t reopened;
     uint32_t live, built;                   /* the recipe in live view too: wanted, and how much of it is ready */
+    uint32_t fast, no_hardware, floats;     /* fast: wanted; the others say whether it is possible */
+    uint32_t live_set;                      /* the user or the list has said something about live view */
+    uint32_t graded;                        /* what is being sent is a grade */
+    uint32_t fitting;                       /* s.fit has begun */
+    uint32_t interrupted;                   /* the recipe that was loading when the mode was changed */
     uint32_t held;                          /* the camera has something for live view: a preview, or memory for it */
     enum View view;                         /* why it is off */
     ColorLutStatus status;
@@ -45,6 +51,7 @@ static struct {
     LutParser parser;
     LutBake bake;
     ColorLutChunk chunk;
+    GradeFit fit;
     LutRaw cube[2];
 } s;
 
@@ -74,8 +81,18 @@ static uint32_t add_number(Text t, uint32_t at, uint32_t v) {
 static uint32_t rows(void) { return 1u + s.recipes.count + (s.recipes.count ? (uint32_t)EXTRA : 1u); }
 
 /* without recipes there is only one row after "Off" */
-static uint32_t live_row(void) { return s.recipes.count ? s.recipes.count + 1u : NONE; }
-static uint32_t load_row(void) { return s.recipes.count ? s.recipes.count + 2u : 1u; }
+static uint32_t mode_row(void) { return s.recipes.count ? s.recipes.count + 1u : NONE; }
+static uint32_t live_row(void) { return s.recipes.count ? s.recipes.count + 2u : NONE; }
+static uint32_t load_row(void) { return s.recipes.count ? s.recipes.count + 3u : 1u; }
+
+static int fast(void) { return s.fast && s.floats && !s.no_hardware; }
+/* costs nothing in the fast mode, so it is on there unless somebody said otherwise */
+static void live_as_usual(void) {
+    if (s.live_set) return;
+    s.live = fast() ? 1u : 0u;
+    s.view = VIEW_FINE;
+    s.built = 0;
+}
 
 static void off_row(Text t) {
     static const char *const text[] = {"Off", "Off (no RECIPES.TXT)", "Off (list line ", "Off (no cube file)", "Off (cube line ",
@@ -87,7 +104,7 @@ static void off_row(Text t) {
 
 static void count_row(Text t) {
     if (!s.status_known) { add(t, 2u, "Status"); return; }
-    if (s.active && !s.status.cache_bytes) {        /* correct, but each picture takes much longer */
+    if (s.active && !s.status.cache_bytes && s.status.active_grid != COLOR_LUT_GRID_GRADE) {        /* correct, but each picture takes much longer */
         add_number(t, add(t, 2u, "Low memory, done "), s.status.applied);
         return;
     }
@@ -100,6 +117,11 @@ static void last_row(Text t) {
     static const char *const why[] = {"", "unreadable ", "format ", "size ", "memory ", "locked "};
     uint32_t at = 2u;
     if (!s.status_known) { add(t, at, "Last photo"); return; }
+    if (s.status.active_grid == COLOR_LUT_GRID_GRADE) {
+        add(t, at, s.status.skip == COLOR_LUT_SKIP_FORMAT ? "HEIF: no LUT" : s.status.skip ? "Last photo: failed" :
+                   s.status.applied ? "Last photo: done" : "No photo yet");
+        return;
+    }
     if (!s.status.skip && !s.status.last_size) { add(t, at, "No photo yet"); return; }
     at = add(t, at, s.status.skip <= COLOR_LUT_SKIP_LOCKED ? why[s.status.skip] : "? ");
     if (s.status.skip == COLOR_LUT_SKIP_FORMAT) {
@@ -122,12 +144,13 @@ static void label(uint32_t i, Text t) {
         else if (i == s.failed && i != s.active) t[0] = '!';     /* the one in use keeps its mark */
         copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
     }
+    else if (i == mode_row()) add(t, 2u, fast() ? "Mode: fast" : s.fast ? "Mode: exact only" : "Mode: exact");
     else if (i == live_row()) {
         static const char *const why[] = {"off", "busy", "no memory", "not here", "too slow", "failed", "ending"};
         add(t, add(t, 2u, "Live view: "), s.live ? "on" : why[s.view]);
     }
     else if (i == load_row()) add(t, 2u, n ? "Reload list" : "Load list");
-    else if (i == n + 3u) count_row(t);
+    else if (i == n + 4u) count_row(t);
     else last_row(t);
 }
 
@@ -184,14 +207,29 @@ static void give_up(enum Note note, uint32_t number) {
 
 static void turn_live(void) {
     s.live = !s.live;
+    s.live_set = 1u;
     s.view = VIEW_FINE;
     s.built = 0;
 }
 
+/* The other mode, with the recipe that is in use or was about to be. */
+static void turn_mode(uint32_t recipe) {
+    const int was = fast();
+    s.fast = !s.fast;
+    live_as_usual();
+    if (!recipe || (was == fast() && recipe == s.active)) { next(); return; }
+    s.note = FINE;
+    s.failed = 0;
+    s.job = RECIPE;
+    s.chosen = recipe;
+    show_list();
+}
+
 static void choose(uint32_t row) {
-    const uint32_t n = s.recipes.count;
-    s.reopened = 0;
+    const uint32_t n = s.recipes.count, interrupted = s.interrupted;
+    s.reopened = s.interrupted = 0;
     if (row >= rows()) { next(); return; }      /* the list got shorter meanwhile */
+    if (row == mode_row()) { turn_mode(interrupted ? interrupted : s.active); return; }
     if (row == live_row()) {
         turn_live();
         next();
@@ -207,6 +245,7 @@ static void choose(uint32_t row) {
         else {
             /* the files may be others now */
             s.job = TEXT;
+            s.no_hardware = 0;
             s.old_list = 1u;
             s.active = s.cube[0].grid = s.cube[1].grid = 0;
             s.status_known = 0;
@@ -226,16 +265,19 @@ static uint32_t crc32(uint32_t crc, const uint8_t *data, uint32_t bytes) {
     return ~crc;
 }
 
-static uint32_t nodes(void) { return s.bake.grid * s.bake.grid * s.bake.grid; }
+static uint32_t grid(void) { return s.graded ? COLOR_LUT_GRID_GRADE : s.bake.grid; }
+static uint32_t bytes(void) { return s.graded ? sizeof(ColorLutGrade) : grid() * grid() * grid() * COLOR_LUT_NODE_BYTES; }
 
 static void next_chunk(void) {
-    uint32_t n = nodes() - s.sent;
+    _Static_assert(COLOR_LUT_CHUNK_MAX % COLOR_LUT_NODE_BYTES == 0u, "whole nodes");
+    uint32_t n = bytes() - s.sent;
     if (!n) { s.phase = COMMIT; return; }
-    if (n > NODES) n = NODES;
-    s.chunk.offset = s.sent * COLOR_LUT_NODE_BYTES;
-    s.chunk.bytes = n * COLOR_LUT_NODE_BYTES;
-    lut_bake_nodes(&s.bake, s.sent, n, s.chunk.data);
-    s.crc = crc32(s.crc, s.chunk.data, s.chunk.bytes);
+    if (n > COLOR_LUT_CHUNK_MAX) n = COLOR_LUT_CHUNK_MAX;
+    s.chunk.offset = s.sent;
+    s.chunk.bytes = n;
+    if (s.graded) copy(s.chunk.data, (const uint8_t *)&s.fit.best + s.sent, n);
+    else lut_bake_nodes(&s.bake, s.sent / COLOR_LUT_NODE_BYTES, n / COLOR_LUT_NODE_BYTES, s.chunk.data);
+    s.crc = crc32(s.crc, s.chunk.data, n);
     s.sent += n;
     s.phase = CHUNK;
 }
@@ -250,7 +292,13 @@ static int prepare(void) {
         .saturation = q->saturation, .chrome = (uint32_t)q->chrome, .chrome_blue = (uint32_t)q->chrome_blue,
     };
     s.sent = s.crc = 0;
-    return lut_bake_begin(&s.bake, &r) == LUT_OK;
+    s.graded = fast() ? 1u : 0u;
+    if (lut_bake_begin(&s.bake, &r) != LUT_OK) return 0;
+    if (s.graded) {
+        s.fitting = 0;
+        s.phase = FIT;
+    }
+    return 1;
 }
 
 /* ---- requests ---- */
@@ -327,8 +375,8 @@ static FxResult submit(const FxServiceModule *api) {
     case SERVICE:
         return fx_sdk_open(&s.client, api, COLOR_LUT_NAME, COLOR_LUT_VERSION);
     case BEGIN: {
-        const ColorLutBegin b = {COLOR_LUT_KIND_3D_YCC, COLOR_LUT_DOMAIN_PHOTO, s.bake.grid,
-                                 nodes() * COLOR_LUT_NODE_BYTES, s.recipes.swap_chroma ? COLOR_LUT_SWAP_CHROMA : 0u, 0u};
+        const ColorLutBegin b = {s.graded ? COLOR_LUT_KIND_GRADE : COLOR_LUT_KIND_3D_YCC, COLOR_LUT_DOMAIN_PHOTO, grid(),
+                                 bytes(), s.recipes.swap_chroma && !s.graded ? COLOR_LUT_SWAP_CHROMA : 0u, 0u};
         return bind(api, s.service, COLOR_LUT_STAGE_BEGIN, &b, sizeof(b));
     }
     case CHUNK:
@@ -342,6 +390,7 @@ static FxResult submit(const FxServiceModule *api) {
         if (s.live) s.held = 1u;
         return bind(api, s.service, COLOR_LUT_LIVE, &v, sizeof(v));
     }
+    case FIT:                                   /* any request that succeeds: the next call comes at once */
     case QUERY:
         return bind(api, s.service, COLOR_LUT_QUERY, 0, 0u);
     case SERVICE_DONE:
@@ -359,6 +408,13 @@ static void error(uint32_t result) {
         s.active = 0;
         if (s.job == RECIPE && !s.reopened) { s.reopened = 1u; s.phase = SERVICE_DONE; return; }
         note = SWITCHED_OFF;
+    }
+    /* an older Port, or something else is at the places: the exact way does not need them */
+    else if (s.phase == BEGIN && s.graded && (result == FX_CAPABILITY || result == FX_STATE || result == FX_ARGUMENT)) {
+        s.no_hardware = 1u;
+        live_as_usual();
+        if (!prepare()) give_up(FAILED, 0u);
+        return;
     }
     else if (s.phase == LIVE) {     /* only the preview: the recipe is in use for photos */
         s.job = IDLE;
@@ -427,6 +483,7 @@ static int look(const FxServiceReply *reply) {
     if (s.want == s.chosen) s.want = NONE;
     else if (s.want == live_row()) { s.want = NONE; turn_live(); }      /* takes effect after COMMIT */
     else if (s.want <= load_row()) {              /* status can wait */
+        if (s.want == mode_row()) s.interrupted = s.chosen;
         s.job = IDLE;
         s.file = 0;
         next();
@@ -535,7 +592,9 @@ static int consume(const FxServiceReply *reply) {
         s.file = 0;
         if (s.job == TEXT) {
             s.job = IDLE;
-            if (s.recipes.live_view) { s.live = s.recipes.live_view == 2u; s.view = VIEW_FINE; }
+            if (s.recipes.mode) s.fast = s.recipes.mode == 2u;
+            if (s.recipes.live_view) { s.live = s.recipes.live_view == 2u; s.live_set = 1u; s.view = VIEW_FINE; }
+            live_as_usual();
         }
         next();
         break;
@@ -557,7 +616,7 @@ static int consume(const FxServiceReply *reply) {
         copy(&s.status, reply->data, sizeof(s.status));
         s.status_known = 1u;
         if (s.phase == COMMIT) {
-            if (s.status.active_crc32 != s.crc || s.status.active_grid != s.bake.grid) return 0;
+            if (s.status.active_crc32 != s.crc || s.status.active_grid != grid()) return 0;
             s.active = s.chosen;
         }
         if (s.live && s.active) { s.phase = LIVE; s.built = 0; break; }
@@ -588,6 +647,8 @@ static int consume(const FxServiceReply *reply) {
         s.held = 0;
         next();
         break;
+    case FIT:
+        break;
     }
     if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);
     return 1;
@@ -614,6 +675,9 @@ int fenestra_module_entry(const FxModuleServices *base) {
         s.owner = api->owner;
         s.generation = api->generation;
         s.want = NONE;
+        s.fast = 1u;
+        s.floats = api->capabilities & FX_SDK_SIMD ? 1u : 0u;
+        live_as_usual();
     }
     if (api->owner != s.owner || api->generation != s.generation) return 3;
     if (api->event == FX_EVENT_STOP || s.stopping) return stop(api) == FX_OK ? 0 : 4;
@@ -625,6 +689,10 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (rc == FX_BUSY) return 0;
         if (rc != FX_OK || !consume(&reply)) return 5;
     }
-    if (s.job == RECIPE && (s.phase == READ || s.phase == CHUNK) && s.now - s.looked >= LOOK_MS) s.looking = 1u;
+    if (s.job == RECIPE && s.phase == FIT) {    /* little for each call: one that takes 100 ms is the end of the module */
+        if (!s.fitting) { grade_fit_begin(&s.fit, &s.bake); s.fitting = 1u; }
+        else if (grade_fit_step(&s.fit)) s.phase = BEGIN;
+    }
+    if (s.job == RECIPE && (s.phase == READ || s.phase == FIT || s.phase == CHUNK) && s.now - s.looked >= LOOK_MS) s.looking = 1u;
     return submit(api) == FX_OK ? 0 : 6;
 }
