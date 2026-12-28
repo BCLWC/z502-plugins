@@ -43,6 +43,8 @@ typedef struct {
 } LutRecipe;
 typedef struct { LutRecipe recipe; int64_t gain[3]; uint32_t grid; } LutBake;
 LutResult lut_bake_begin(LutBake *b, const LutRecipe *recipe);
+/* One colour, red, green and blue as 0..1 << 20. */
+void lut_bake_color(const LutBake *b, const int32_t in[3], int32_t out[3]);
 /* `count` nodes of grid^3, 6 bytes each, see port_color_lut.h */
 void lut_bake_nodes(const LutBake *b, uint32_t first, uint32_t count, uint8_t *out);
 #endif

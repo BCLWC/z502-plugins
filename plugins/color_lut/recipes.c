@@ -119,13 +119,17 @@ static int line(Recipes *r) {
         r->live_view = same(value, "on") ? 2u : 1u;
         return r->live_view == 2u || same(value, "off");
     }
+    if (same(s, "mode")) {
+        r->mode = same(value, "fast") ? 2u : 1u;
+        return r->mode == 2u || same(value, "exact");
+    }
     if (!same(s, "chroma")) return 0;
     r->swap_chroma = same(value, "crcb") ? 1u : 0u;
     return r->swap_chroma || same(value, "cbcr");
 }
 
 void recipes_begin(Recipes *r) {
-    r->count = r->swap_chroma = r->live_view = r->line_no = r->line_len = r->wrong = 0;
+    r->count = r->swap_chroma = r->live_view = r->mode = r->line_no = r->line_len = r->wrong = 0;
 }
 
 int recipes_feed(Recipes *r, const void *data, size_t size) {

@@ -197,7 +197,7 @@ class PluginTests(unittest.TestCase):
                 continue
             harness = "tests/wav_exchange.c" if descriptor.get("menu") == "wav" else "tests/exchange.c"
             exe = Path(temp.name) / directory.name
-            srcs = [str(s) for s in build.plugin_sources(directory, descriptor)]
+            srcs = [str(s) for s in build.plugin_sources(directory, descriptor) + build.simd_sources(directory, descriptor)]
             subprocess.run([host_cc, "-std=c11", "-O2", "-Wall",
                             "-Wextra", "-Werror", "-Wconversion", "-Wshadow",
                             "-I", str(SDK / "include"), str(ROOT / harness),

@@ -16,6 +16,7 @@ typedef struct {
     Recipe item[RECIPE_MAX];
     uint32_t count, swap_chroma;
     uint32_t live_view;                 /* 0: not said, 1: off, 2: on */
+    uint32_t mode;                      /* 0: not said, 1: exact, 2: fast */
     uint32_t line_no, line_len, wrong;  /* wrong: number of the first bad line, 0: none */
     char line[RECIPE_LINE];
 } Recipes;
