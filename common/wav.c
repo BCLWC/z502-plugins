@@ -1,32 +1,46 @@
-/* Choice list of SD-card shutter sounds. Index zero is Off, then up to eight filename stems from
- * the restricted read-only manifest SHUTTER_SOUND/PLAYLIST.TXT, then one live volume entry cycling
- * 1..5. Without a valid manifest the compatible defaults SHUT1.WAV..SHUT8.WAV are shown. Every WAV
- * path is one validated basename below SHUTTER_SOUND/; z63.file receives no manifest-supplied path.
- * The plugin converts PCM to 48 kHz stereo, publishes it, verifies Port volume and previews it. */
+/* Auto-scanning SD-card shutter sound plugin.
+ *
+ * Scans <boot>:\FENESTRA\SND\ (and <boot>:\FENESTRA\SHUTTER_SOUND\ for backward
+ * compatibility) through Core's standard card.files directory enumeration API
+ * (FX_FILE_DIRECTORY_OPEN / NEXT / CLOSE) — no PLAYLIST.TXT or fixed SHUT1..8
+ * filenames required. Discovered .WAV files (up to 60, sorted alphabetically)
+ * appear directly in a paginated choice list:
+ *   0                Off (or localized failure reason)
+ *   1 .. file_count  Discovered WAV filename stems (or empty-folder hint if 0)
+ *   last             Live volume 1..5
+ *
+ * Decodes 8/16/24/32-bit PCM, 32-bit IEEE float, and WAVE_FORMAT_EXTENSIBLE
+ * WAV files (mono/stereo, 8..192 kHz) into 48 kHz stereo 16-bit PCM using pure
+ * integer math, publishes to camera.photo.wav_shutter, persists selection by
+ * filename hash in SHUTTR.CFG, and supports independent Silent Mode E-shutter
+ * sound (Z8-style). */
 #include "plugin.h"
 #include "port_wav_shutter.h"
 
-#define WAV_FILE_BINDING "z63.file"
-#define WAV_FILE_VERSION 1u
 #define WAV_RATE 48000u
 #define WAV_MAX_PCM FX_Z502_WAV_MAX_PCM_BYTES
-#define WAV_CHUNK 768u
-#define WAV_MAX_SKIP 65536u
+/* card.files FX_FILE_READ cap is FX_SERVICE_BYTES - sizeof(FxFileRequest) = 688 B.
+ * 672 is <= 688 and an exact multiple of 2, 3, 4, 6, and 8 bytes/frame. */
+#define WAV_CHUNK 672u
+#define WAV_MAX_SKIP 1048576u
 #define WAV_FRAMES_MAX (WAV_MAX_PCM / 4u)
-#define WAV_MAX_FILES 8u
+#define WAV_MAX_FILES 60u
 #define WAV_LABEL_CHARS 21u
 #define WAV_NAME_CHARS 48u
-#define WAV_MANIFEST_CHUNK 256u
-#define WAV_MANIFEST_MAX 1024u
-#define WAV_LONG_DIR "SHUTTER_SOUND/"
-#define WAV_SHORT_DIR "SND/"
-#define WAV_MANIFEST_NAME "PLAYLIST.TXT"
+#define WAV_DIR_COUNT 2u
 
-/* Localized menu strings from plugins/shutter/module.c; the Plugin fields stay ASCII for
- * title_en/help_en, while the list chunk (one label set for every UI language) is Chinese. */
+_Static_assert(WAV_CHUNK <= FX_SERVICE_BYTES - sizeof(FxFileRequest),
+               "WAV_CHUNK fits card.files FX_FILE_READ");
+_Static_assert(WAV_MAX_FILES + 2u <= FX_Z63_MENU2_LIST_MAX,
+               "Off + WAV_MAX_FILES + Volume fits MENU2 list");
+
+/* Localized menu strings from plugins/shutter/module.c. */
 extern const uint16_t wav_title_zh[FX_Z63_MENU2_TEXT_UTF16];
 extern const uint16_t wav_help_zh[FX_Z63_MENU2_HELP_UTF16];
 extern const uint16_t wav_off_failed[FX_Z63_MENU2_OPTION_UTF16];
+extern const uint16_t wav_off_read_failed[FX_Z63_MENU2_OPTION_UTF16];
+extern const uint16_t wav_off_bad_format[FX_Z63_MENU2_OPTION_UTF16];
+extern const uint16_t wav_no_files[FX_Z63_MENU2_LIST_LABEL_UTF16];
 extern const uint16_t wav_cut_mark[];
 extern const uint16_t wav_off[FX_Z63_MENU2_LIST_LABEL_UTF16];
 extern const uint16_t wav_volume[FX_Z502_WAV_VOLUME_MAX][FX_Z63_MENU2_LIST_LABEL_UTF16];
@@ -40,27 +54,32 @@ extern const uint16_t wav_silent_off[FX_Z63_MENU2_OPTION_UTF16];
 extern const uint16_t wav_silent_on[FX_Z63_MENU2_OPTION_UTF16];
 extern const uint16_t wav_silent_off_failed[FX_Z63_MENU2_OPTION_UTF16];
 
+static const char *const k_scan_dirs[WAV_DIR_COUNT] = {"SND", "SHUTTER_SOUND"};
+
 enum Phase {
-    PH_MENU, PH_REGISTER, PH_REGISTER_SILENT, PH_PLAYLIST_BIND, PH_PLAYLIST_OPEN, PH_PLAYLIST_READ,
-    PH_PLAYLIST_CLOSE, PH_PLAYLIST_UNBIND, PH_UPDATE, PH_POLL, PH_POLL_SILENT,
-    PH_FILE_BIND, PH_FILE_OPEN, PH_FILE_READ, PH_FILE_CLOSE, PH_FILE_UNBIND,
+    PH_MENU, PH_REGISTER, PH_REGISTER_SILENT,
+    PH_CFG_BIND,
+    PH_DIR_OPEN, PH_DIR_NEXT, PH_DIR_CLOSE,
+    PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
+    PH_UPDATE, PH_POLL, PH_POLL_SILENT,
+    PH_FILE_OPEN, PH_FILE_READ, PH_FILE_CLOSE,
     PH_SRV_OPEN, PH_SRV_PUBLISH, PH_SRV_QUERY, PH_SRV_PREVIEW, PH_SRV_CLEAR, PH_SRV_CLOSE,
     PH_VOL_SET, PH_VOL_GET, PH_VOL_ROLLBACK, PH_VOL_PREVIEW,
     PH_SILENT_SET, PH_SILENT_GET, PH_SILENT_PREVIEW, PH_UPDATE_SILENT,
-    PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE
 };
 
+enum FailKind { FAIL_NONE = 0u, FAIL_SERVICE = 1u, FAIL_READ = 2u, FAIL_FORMAT = 3u };
 enum VolumeJob { VOL_NONE, VOL_PUBLISH, VOL_UI };
-
 enum WavState { WS_RIFF, WS_CHUNK, WS_FMT, WS_SKIP, WS_DATA, WS_DONE, WS_FAIL };
+enum WavFormat { WF_NONE = 0u, WF_PCM = 1u, WF_FLOAT = 3u };
 
 typedef struct {
     uint32_t state, have, need, skip_left, data_left;
-    uint8_t acc[16];
-    uint8_t carry[4];             /* bytes of a frame left over by a short read */
+    uint8_t acc[40];              /* fits 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk */
+    uint8_t carry[8];             /* bytes of a frame left over by a short read (max 8 B) */
     uint32_t carry_n;
-    uint32_t channels, rate;
+    uint32_t format, channels, rate, bits, frame_bytes;
     int have_fmt, truncated;
     /* Linear integer resampler towards 48 kHz: output frame i sits at pos_scaled / WAV_RATE
      * input frames, blended between the frame at in_idx and the next one. */
@@ -70,30 +89,20 @@ typedef struct {
     int have_prev;
 } Wav;
 
-static const char *const default_names[] = {
-    "SHUT1.WAV", "SHUT2.WAV", "SHUT3.WAV", "SHUT4.WAV",
-    "SHUT5.WAV", "SHUT6.WAV", "SHUT7.WAV", "SHUT8.WAV"
-};
-_Static_assert(sizeof(default_names) / sizeof(default_names[0]) == WAV_MAX_FILES &&
-               WAV_MAX_FILES + 2u <= FX_Z63_MENU2_LIST_CHUNK,
-               "One list message per update");
-
 /* One independent state machine per WLM. Never keep pointers into a reply. */
 static struct {
     FxSdkClient client;
     enum Phase phase;
-    uint64_t menu, file, service, cfg;
+    uint64_t menu, service, cfg, cfg_file, dir_handle, wav_file;
     uint32_t owner, generation, row, silent_row, want, load_target, retries, stopping, failed, truncated;
-    uint64_t cfg_file;
-    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring, restore_silent, have_restore;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring, restore_silent, have_restore, booted;
     uint32_t restore_v[3];
     uint32_t active, file_count, volume, volume_candidate, volume_failed;
     uint32_t silent_sound, silent_candidate, silent_failed, open_for_silent, close_for_silent;
+    uint32_t scan_dir_idx, list_offset, read_err;
     enum VolumeJob volume_job;
-    uint32_t manifest_len, manifest_bad, short_dir, short_file;
-    uint32_t file_handle;
     char names[WAV_MAX_FILES][WAV_NAME_CHARS + 1u];
-    uint8_t manifest[WAV_MANIFEST_MAX];
+    uint8_t dirs[WAV_MAX_FILES];  /* 0 = SND, 1 = SHUTTER_SOUND */
     Wav wav;
     uint8_t pcm[WAV_MAX_PCM];
 } state = {.volume = FX_Z502_WAV_VOLUME_DEFAULT};
@@ -114,63 +123,129 @@ static uint8_t ascii_lower(uint8_t c) {
     return c >= 'A' && c <= 'Z' ? (uint8_t)(c + ('a' - 'A')) : c;
 }
 
-static void default_playlist(void) {
-    state.file_count = WAV_MAX_FILES;
-    for (uint32_t i = 0u; i < WAV_MAX_FILES; ++i) {
-        uint32_t j = 0u;
-        while (j < WAV_NAME_CHARS && default_names[i][j]) {
-            state.names[i][j] = default_names[i][j];
-            ++j;
-        }
-        state.names[i][j] = 0;
+static int name_eq_ci(const char *a, const char *b) {
+    for (uint32_t i = 0u; i <= WAV_NAME_CHARS; ++i) {
+        if (ascii_lower((uint8_t)a[i]) != ascii_lower((uint8_t)b[i])) return 0;
+        if (!a[i]) return 1;
     }
+    return 0;
 }
 
-static int playlist_name_valid(const uint8_t *name, uint32_t len) {
-    if (len < 5u || len > WAV_NAME_CHARS) return 0;
-    if (name[len - 4u] != '.' || ascii_lower(name[len - 3u]) != 'w' ||
-        ascii_lower(name[len - 2u]) != 'a' || ascii_lower(name[len - 1u]) != 'v') return 0;
-    for (uint32_t i = 0u; i < len; ++i) {
-        const uint8_t c = name[i];
-        if (c < 0x21u || c > 0x7eu || c == '/' || c == '\\' || c == ':' || c == '*' ||
-            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return 0;
+static int name_cmp_ci(const char *a, const char *b) {
+    for (uint32_t i = 0u; i <= WAV_NAME_CHARS; ++i) {
+        const uint8_t ca = ascii_lower((uint8_t)a[i]);
+        const uint8_t cb = ascii_lower((uint8_t)b[i]);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (!ca) return 0;
     }
+    return 0;
+}
+
+/* Stable non-zero FNV-1a key of lowercase filename for SHUTTR.CFG persistence.
+ * Always > WAV_MAX_FILES so it never collides with 0 (Off) or legacy 1..60 indices. */
+static uint32_t wav_name_key(const char *name) {
+    uint32_t h = 2166136261u;
+    for (; name && *name; ++name) {
+        h ^= ascii_lower((uint8_t)*name);
+        h *= 16777619u;
+    }
+    if (h <= WAV_MAX_FILES) h |= UINT32_C(0x80000000);
+    return h;
+}
+
+static int is_dos_reserved(const char *name, uint32_t len) {
+    uint32_t stem = 0u;
+    while (stem < len && name[stem] != '.') ++stem;
+    while (stem && name[stem - 1u] == ' ') --stem;
+    if (stem < 3u || stem > 4u) return 0;
+    uint8_t low[4];
+    for (uint32_t i = 0u; i < stem; ++i) low[i] = ascii_lower((uint8_t)name[i]);
+    if (stem == 3u)
+        return (low[0] == 'c' && low[1] == 'o' && low[2] == 'n') ||
+               (low[0] == 'p' && low[1] == 'r' && low[2] == 'n') ||
+               (low[0] == 'a' && low[1] == 'u' && low[2] == 'x') ||
+               (low[0] == 'n' && low[1] == 'u' && low[2] == 'l');
+    return ((low[0] == 'c' && low[1] == 'o' && low[2] == 'm') ||
+            (low[0] == 'l' && low[1] == 'p' && low[2] == 't')) &&
+           low[3] >= '1' && low[3] <= '9';
+}
+
+/* Validate one directory entry returned by card.files FX_FILE_DIRECTORY_NEXT.
+ * Accepts any openable ASCII .wav filename (including internal spaces) up to
+ * WAV_NAME_CHARS bytes, skipping directories, empty files, and dotfiles (._*). */
+static int accept_dirent(const FxFileDirectoryEntry *de, char out[WAV_NAME_CHARS + 1u]) {
+    if (!de || (de->attributes & 0x10u) != 0u || !de->bytes) return 0;
+    uint32_t len = 0u;
+    while (len < 255u && de->name[len]) {
+        const uint16_t u = de->name[len];
+        if (len >= WAV_NAME_CHARS) return 0;
+        if (u < 0x20u || u > 0x7eu || u == '/' || u == '\\' || u == ':' || u == '*' ||
+            u == '?' || u == '"' || u == '<' || u == '>' || u == '|')
+            return 0;
+        out[len++] = (char)u;
+    }
+    if (len < 5u || out[0] == '.' || out[len - 1u] == ' ' || out[len - 1u] == '.') return 0;
+    if (out[len - 4u] != '.' || ascii_lower((uint8_t)out[len - 3u]) != 'w' ||
+        ascii_lower((uint8_t)out[len - 2u]) != 'a' || ascii_lower((uint8_t)out[len - 1u]) != 'v')
+        return 0;
+    if (is_dos_reserved(out, len)) return 0;
+    out[len] = 0;
     return 1;
 }
 
-/* Parse one filename per line. Blank lines and # comments are accepted. Any malformed, duplicate,
- * overlong or ninth entry rejects the whole manifest and falls back to SHUT1..8.WAV. */
-static int custom_playlist(void) {
-    uint32_t count = 0u, pos = 0u;
-    while (pos < state.manifest_len) {
-        uint32_t start = pos;
-        while (pos < state.manifest_len && state.manifest[pos] != '\n') ++pos;
-        uint32_t end = pos;
-        if (pos < state.manifest_len) ++pos;
-        while (start < end && (state.manifest[start] == ' ' || state.manifest[start] == '\t' ||
-                               state.manifest[start] == '\r')) ++start;
-        while (end > start && (state.manifest[end - 1u] == ' ' || state.manifest[end - 1u] == '\t' ||
-                               state.manifest[end - 1u] == '\r')) --end;
-        if (start == end || state.manifest[start] == '#') continue;
-        const uint32_t len = end - start;
-        if (count >= WAV_MAX_FILES || !playlist_name_valid(state.manifest + start, len)) return 0;
-        for (uint32_t i = 0u; i < count; ++i) {
-            uint32_t j = 0u;
-            while (j < len + 1u && ascii_lower((uint8_t)state.names[i][j]) ==
-                   ascii_lower(j < len ? state.manifest[start + j] : 0u)) ++j;
-            if (j == len + 1u) return 0;
-        }
-        for (uint32_t i = 0u; i < len; ++i) state.names[count][i] = (char)state.manifest[start + i];
-        state.names[count][len] = 0;
-        ++count;
-    }
-    state.file_count = count;
-    return count != 0u;
+static void record_discovered(const char name[WAV_NAME_CHARS + 1u], uint8_t dir_idx) {
+    if (state.file_count >= WAV_MAX_FILES) return;
+    for (uint32_t i = 0u; i < state.file_count; ++i)
+        if (name_eq_ci(state.names[i], name)) return;
+    copy_bytes(state.names[state.file_count], name, WAV_NAME_CHARS + 1u);
+    state.dirs[state.file_count] = dir_idx;
+    ++state.file_count;
 }
 
-static void finish_playlist(void) {
-    if (state.manifest_bad || state.manifest_len >= WAV_MANIFEST_MAX || !custom_playlist())
-        default_playlist();
+static void sort_discovered(void) {
+    for (uint32_t i = 1u; i < state.file_count; ++i) {
+        char tmp[WAV_NAME_CHARS + 1u];
+        copy_bytes(tmp, state.names[i], sizeof(tmp));
+        const uint8_t tmp_dir = state.dirs[i];
+        uint32_t j = i;
+        while (j > 0u && name_cmp_ci(state.names[j - 1u], tmp) > 0) {
+            copy_bytes(state.names[j], state.names[j - 1u], sizeof(tmp));
+            state.dirs[j] = state.dirs[j - 1u];
+            --j;
+        }
+        copy_bytes(state.names[j], tmp, sizeof(tmp));
+        state.dirs[j] = tmp_dir;
+    }
+}
+
+/* Pure integer IEEE-754 binary32 -> signed 16-bit PCM (no FPU/soft-float). */
+static int32_t f32_to_s16(uint32_t bits) {
+    const uint32_t sign = bits >> 31u;
+    const uint32_t exp = (bits >> 23u) & 0xffu;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 0xffu) {
+        if (frac) return 0; /* NaN */
+        return sign ? -32768 : 32767; /* +/-Inf */
+    }
+    const int32_t e = (int32_t)exp - 127;
+    if (e >= 0) return sign ? -32768 : 32767;
+    if (e < -15) return 0;
+    const uint32_t mant = 0x800000u | frac;
+    const uint32_t shift = (uint32_t)(8 - e); /* 9..23 */
+    const int32_t mag = (int32_t)(mant >> shift);
+    return sign ? -mag : mag;
+}
+
+static int32_t decode_channel(const uint8_t *p, uint32_t format, uint32_t bits) {
+    if (format == WF_FLOAT && bits == 32u) return f32_to_s16(le32(p));
+    if (bits == 8u) return ((int32_t)p[0] - 128) * 256;
+    if (bits == 16u) return (int16_t)(uint16_t)le16(p);
+    if (bits == 24u) {
+        const uint32_t raw = (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u);
+        return (int16_t)(uint16_t)(raw >> 8u);
+    }
+    if (bits == 32u) return (int16_t)(uint16_t)(le32(p) >> 16u);
+    return 0;
 }
 
 static void wav_fail(Wav *w) { w->state = WS_FAIL; }
@@ -221,9 +296,7 @@ static void wav_frame(Wav *w, int32_t l, int32_t r) {
     w->in_idx += 1u;
 }
 
-/* End of the PCM data. At a rate other than 48 kHz the last frame is held across the rest of
- * its interval, so the output covers ceil(frames * 48000 / rate) frames instead of stopping
- * before the last interval. */
+/* Hold the last frame across the final interval for non-48 kHz sources. */
 static void wav_finish(Wav *w) {
     if (w->state == WS_DATA && w->rate && w->rate != WAV_RATE && w->have_prev)
         wav_frame(w, w->prev_l, w->prev_r);
@@ -232,9 +305,9 @@ static void wav_finish(Wav *w) {
 
 /* One complete input frame; at the end of the data chunk the tail is finished. */
 static void wav_sample(Wav *w, const uint8_t *p, uint32_t fb) {
-    const int32_t s0 = (int16_t)(uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8u));
-    int32_t l = s0, r = s0;
-    if (w->channels == 2u) r = (int16_t)(uint16_t)((uint32_t)p[2] | ((uint32_t)p[3] << 8u));
+    const uint32_t cb = w->bits / 8u;
+    const int32_t l = decode_channel(p, w->format, w->bits);
+    const int32_t r = w->channels == 2u ? decode_channel(p + cb, w->format, w->bits) : l;
     w->data_left -= fb;
     wav_frame(w, l, r);
     if (!w->data_left && w->state == WS_DATA) wav_finish(w);
@@ -256,13 +329,44 @@ static uint32_t wav_want(const Wav *w) {
     case WS_SKIP:
         return w->skip_left < WAV_CHUNK ? w->skip_left : WAV_CHUNK;
     case WS_DATA: {
-        const uint32_t fb = w->channels * 2u;
+        const uint32_t fb = w->frame_bytes;
         const uint32_t left = w->data_left < WAV_CHUNK ? w->data_left : WAV_CHUNK;
-        return left - left % fb;
+        return fb ? (left - left % fb) : 0u;
     }
     default:
         return 0u;
     }
+}
+
+static int parse_fmt_chunk(Wav *w) {
+    static const uint8_t k_guid_tail[14] = {
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71
+    };
+    uint32_t tag = le16(w->acc);
+    const uint32_t ch = le16(w->acc + 2u);
+    const uint32_t rate = le32(w->acc + 4u);
+    const uint32_t bits = le16(w->acc + 14u);
+    if (tag == 0xfffeu) {
+        if (w->need < 40u) return 0;
+        for (uint32_t i = 0u; i < 14u; ++i)
+            if (w->acc[26u + i] != k_guid_tail[i]) return 0;
+        tag = le16(w->acc + 24u);
+    }
+    if ((ch != 1u && ch != 2u) || rate < 8000u || rate > 192000u) return 0;
+    if (tag == WF_PCM) {
+        if (bits != 8u && bits != 16u && bits != 24u && bits != 32u) return 0;
+    } else if (tag == WF_FLOAT) {
+        if (bits != 32u) return 0;
+    } else {
+        return 0;
+    }
+    w->have_fmt = 1;
+    w->format = tag;
+    w->channels = ch;
+    w->rate = rate;
+    w->bits = bits;
+    w->frame_bytes = ch * (bits / 8u);
+    return 1;
 }
 
 static void wav_feed(Wav *w, const uint8_t *p, uint32_t n) {
@@ -280,9 +384,8 @@ static void wav_feed(Wav *w, const uint8_t *p, uint32_t n) {
             continue;
         }
         if (w->state == WS_DATA) {
-            const uint32_t fb = w->channels * 2u;
+            const uint32_t fb = w->frame_bytes;
             if (w->carry_n) {
-                /* A short read left part of a frame; complete it with the next bytes. */
                 const uint32_t need = fb - w->carry_n;
                 const uint32_t take = n < need ? n : need;
                 copy_bytes(w->carry + w->carry_n, p, take);
@@ -298,7 +401,7 @@ static void wav_feed(Wav *w, const uint8_t *p, uint32_t n) {
                 p += fb;
                 n -= fb;
             }
-            if (n && w->state == WS_DATA) { /* a read that ends inside a frame */
+            if (n && w->state == WS_DATA) {
                 copy_bytes(w->carry, p, n);
                 w->carry_n = n;
                 n = 0u;
@@ -330,11 +433,12 @@ static void wav_feed(Wav *w, const uint8_t *p, uint32_t n) {
                     wav_fail(w);
                     break;
                 }
-                w->skip_left = (csz - 16u) + (csz & 1u);
+                const uint32_t capture = csz >= 40u ? 40u : 16u;
+                w->skip_left = (csz - capture) + (csz & 1u);
                 w->state = WS_FMT;
-                w->need = 16u;
+                w->need = capture;
             } else if (cid == 0x61746164u) { /* "data" */
-                if (!w->have_fmt || csz < 4u) {
+                if (!w->have_fmt || csz < w->frame_bytes) {
                     wav_fail(w);
                     break;
                 }
@@ -350,15 +454,10 @@ static void wav_feed(Wav *w, const uint8_t *p, uint32_t n) {
                 w->need = 8u;
             }
         } else if (w->state == WS_FMT) {
-            const uint32_t tag = le16(w->acc), ch = le16(w->acc + 2u);
-            const uint32_t rate = le32(w->acc + 4u), bits = le16(w->acc + 14u);
-            if (tag != 1u || bits != 16u || (ch != 1u && ch != 2u) || rate < 8000u || rate > 96000u) {
+            if (!parse_fmt_chunk(w)) {
                 wav_fail(w);
                 break;
             }
-            w->have_fmt = 1;
-            w->channels = ch;
-            w->rate = rate;
             if (w->skip_left) {
                 w->state = WS_SKIP;
             } else {
@@ -376,6 +475,11 @@ static FxResult menu_call(const FxServiceModule *api, uint32_t command,
                            (FX_Z63_MENU2_VERSION << 8) | command, 0u, data, bytes);
 }
 
+static FxResult cfg_call(const FxServiceModule *api, uint32_t command, uint64_t arg3,
+                         const void *data, uint32_t bytes) {
+    return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.cfg, command, arg3, data, bytes);
+}
+
 static void copy_label(uint16_t *dst, const uint16_t *src) {
     uint32_t n = 0u;
     while (n < WAV_LABEL_CHARS && src[n]) {
@@ -391,8 +495,6 @@ static uint32_t unit_len(const uint16_t *src, uint32_t limit) {
     return n;
 }
 
-/* Show only the filename stem. The truncation note replaces tail characters so it always fits in
- * the 21 UTF-16 units available after the two-unit selection marker. */
 static void file_label(uint16_t *dst, uint32_t choice, uint32_t cut) {
     const char *path = state.names[choice - 1u];
     uint32_t len = 0u;
@@ -406,71 +508,117 @@ static void file_label(uint16_t *dst, uint32_t choice, uint32_t cut) {
     dst[n + mark] = 0u;
 }
 
-static FxResult list_update(const FxServiceModule *api, uint32_t selected, uint32_t failed) {
+/* Total menu items:
+ *   When file_count > 0: 0 = Off, 1..file_count = WAVs, file_count+1 = Volume.
+ *   When file_count == 0: 0 = Off, 1 = empty-folder hint (click rescans), 2 = Volume. */
+static uint32_t list_total_items(void) {
+    return state.file_count ? (state.file_count + 2u) : 3u;
+}
+
+static const uint16_t *off_label_for(uint32_t failed) {
+    if (failed == FAIL_READ) return wav_off_read_failed;
+    if (failed == FAIL_FORMAT) return wav_off_bad_format;
+    if (failed) return wav_off_failed;
+    return wav_off;
+}
+
+static FxResult list_update_chunk(const FxServiceModule *api, uint32_t selected, uint32_t failed) {
     FxZ63Menu2ListChunk chunk = {0};
-    const uint32_t count = state.file_count + 2u;
-    if (count > FX_Z63_MENU2_LIST_CHUNK || selected >= count) return FX_ARGUMENT;
+    const uint32_t total = list_total_items();
+    const uint32_t offset = state.list_offset;
+    if (total > FX_Z63_MENU2_LIST_MAX || selected >= total || offset >= total) return FX_ARGUMENT;
+    uint32_t n = total - offset;
+    if (n > FX_Z63_MENU2_LIST_CHUNK) n = FX_Z63_MENU2_LIST_CHUNK;
     chunk.handle = state.row;
-    chunk.count = chunk.total = count;
+    chunk.offset = offset;
+    chunk.count = n;
+    chunk.total = total;
     chunk.selected = selected;
-    for (uint32_t i = 0; i < count; ++i) {
-        chunk.labels[i][0] = i == selected ? '*' : ' ';
-        chunk.labels[i][1] = ' ';
-        uint16_t *label = chunk.labels[i] + 2u;
-        if (!i) copy_label(label, failed ? wav_off_failed : wav_off);
-        else if (i <= state.file_count)
+    for (uint32_t j = 0u; j < n; ++j) {
+        const uint32_t i = offset + j;
+        chunk.labels[j][0] = i == selected ? '*' : ' ';
+        chunk.labels[j][1] = ' ';
+        uint16_t *label = chunk.labels[j] + 2u;
+        if (!i) {
+            copy_label(label, off_label_for(failed));
+        } else if (state.file_count && i <= state.file_count) {
             file_label(label, i, i == selected && state.truncated);
-        else if (state.volume_failed)
+        } else if (!state.file_count && i == 1u) {
+            copy_label(label, wav_no_files);
+        } else if (state.volume_failed) {
             copy_label(label, wav_volume_failed[state.volume - 1u]);
-        else copy_label(label, wav_volume[state.volume - 1u]);
+        } else {
+            copy_label(label, wav_volume[state.volume - 1u]);
+        }
     }
     return menu_call(api, FX_Z63_MENU2_LIST_SET, &chunk, sizeof(chunk));
 }
 
-/* After a failed load or publish: show Off (retry) once any open bindings are closed. */
-static void load_failed(void) {
-    state.failed = 1u;
+static void begin_list_update(void) {
+    state.list_offset = 0u;
+    state.phase = PH_UPDATE;
+}
+
+/* After a failed load or publish: show Off (reason) once any open service is cleared. */
+static void load_failed(uint32_t reason) {
+    state.failed = reason ? reason : FAIL_SERVICE;
     state.truncated = 0u;
     state.want = 0u;
     state.active = 0u;
     state.volume_failed = 0u;
     state.restoring = 0u;
     state.restore_silent = 0u;
-    /* A refused, missing or malformed sound is not a confirmed choice.
-     * Keep the last saved record rather than overwriting it with Off. */
     state.cfg_dirty = 0u;
     state.cfg_tries = 0u;
-    state.phase = state.service ? PH_SRV_CLEAR : PH_UPDATE;
+    if (state.service) {
+        state.phase = PH_SRV_CLEAR;
+    } else {
+        begin_list_update();
+    }
 }
 
-static FxResult cfg_call(const FxServiceModule *api, uint32_t command,
-                         const void *data, uint32_t bytes) {
-    return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.cfg, command, 0u, data, bytes);
+/* Match persisted v[0] against discovered WAVs: supports both filename FNV-1a key
+ * (> WAV_MAX_FILES) and legacy 1..N slot indices. */
+static uint32_t resolve_saved_slot(uint32_t saved) {
+    if (!saved || !state.file_count) return 0u;
+    if (saved <= state.file_count) return saved;
+    if (saved <= WAV_MAX_FILES) return 0u;
+    for (uint32_t i = 0u; i < state.file_count; ++i)
+        if (wav_name_key(state.names[i]) == saved) return i + 1u;
+    return 0u;
 }
 
-/* Apply the saved sound slot, volume and silent-mode choice after the playlist is known. */
 static void wav_restore_apply(void) {
-    const uint32_t active = state.restore_v[0];
+    const uint32_t active = resolve_saved_slot(state.restore_v[0]);
     state.volume = state.restore_v[1];
     state.restoring = 1u;
     state.restore_silent = state.restore_v[2] ? 1u : 0u;
-    if (active && active <= state.file_count) {
+    if (active && state.cfg) {
         state.want = active;
         state.load_target = active;
-        state.short_file = 0u;
-        state.failed = 0u;
+        state.failed = FAIL_NONE;
+        state.read_err = 0u;
         wav_reset(&state.wav);
-        state.phase = PH_FILE_BIND;
+        state.phase = PH_FILE_OPEN;
     } else if (state.restore_silent) {
         state.silent_candidate = 1u;
         state.silent_failed = 0u;
-        /* Paint the restored custom-sound/volume row first, then enable the
-         * independent E-shutter row. PH_UPDATE consumes restore_silent. */
-        state.phase = PH_UPDATE;
+        begin_list_update();
     } else {
         state.restoring = 0u;
-        state.phase = PH_UPDATE;
+        begin_list_update();
     }
+}
+
+static void build_wav_rel_path(char out[64], uint32_t choice) {
+    zero_bytes(out, 64u);
+    const char *dir = k_scan_dirs[state.dirs[choice - 1u] ? 1u : 0u];
+    const char *name = state.names[choice - 1u];
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; dir[i] && pos + 2u < 64u; ++i) out[pos++] = dir[i];
+    out[pos++] = '/';
+    for (uint32_t i = 0u; name[i] && pos + 1u < 64u; ++i) out[pos++] = name[i];
+    out[pos] = 0;
 }
 
 static FxResult submit(const FxServiceModule *api) {
@@ -510,38 +658,40 @@ static FxResult submit(const FxServiceModule *api) {
         copy_bytes(row.options[1], wav_silent_on, sizeof(row.options[1]));
         return menu_call(api, FX_Z63_MENU2_REGISTER, &row, sizeof(row));
     }
-    case PH_PLAYLIST_BIND:
-        return fx_sdk_open(&state.client, api, WAV_FILE_BINDING, WAV_FILE_VERSION);
-    case PH_PLAYLIST_OPEN: {
+    case PH_CFG_BIND:
+        return fx_sdk_open(&state.client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
+    case PH_DIR_OPEN: {
+        const char *dir = k_scan_dirs[state.scan_dir_idx];
+        uint32_t len = 0u;
+        while (dir[len]) ++len;
+        return cfg_call(api, FX_FILE_DIRECTORY_OPEN, 0u, dir, len + 1u);
+    }
+    case PH_DIR_NEXT:
+        return cfg_call(api, FX_FILE_DIRECTORY_NEXT, state.dir_handle, 0, 0u);
+    case PH_DIR_CLOSE:
+        return cfg_call(api, FX_FILE_DIRECTORY_CLOSE, state.dir_handle, 0, 0u);
+    case PH_CFG_RD_OPEN: {
         FxFileRequest req;
-        zero_bytes(&req, sizeof(req));
+        z502_cfg_zero(&req, sizeof(req));
         req.mode = FX_FILE_READ_ONLY;
-        const char *dir = state.short_dir ? WAV_SHORT_DIR : WAV_LONG_DIR;
-        uint32_t pos = 0u;
-        for (uint32_t i = 0u; dir[i]; ++i) req.name[pos++] = dir[i];
-        for (uint32_t i = 0u; WAV_MANIFEST_NAME[i]; ++i) req.name[pos++] = WAV_MANIFEST_NAME[i];
-        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_OPEN, 0,
-                               &req, sizeof(req));
+        z502_cfg_name(&req, plugin.cfg);
+        return cfg_call(api, FX_FILE_OPEN, 0u, &req, sizeof(req));
     }
-    case PH_PLAYLIST_READ: {
+    case PH_CFG_RD_READ: {
         FxFileRequest req;
-        zero_bytes(&req, sizeof(req));
-        req.handle = state.file_handle;
-        req.bytes = WAV_MANIFEST_CHUNK;
-        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_READ, 0,
-                               &req, sizeof(req));
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        req.bytes = Z502_CFG_BYTES;
+        return cfg_call(api, FX_FILE_READ, 0u, &req, sizeof(req));
     }
-    case PH_PLAYLIST_CLOSE: {
+    case PH_CFG_RD_CLOSE: {
         FxFileRequest req;
-        zero_bytes(&req, sizeof(req));
-        req.handle = state.file_handle;
-        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_CLOSE, 0,
-                               &req, sizeof(req));
+        z502_cfg_zero(&req, sizeof(req));
+        req.handle = state.cfg_file;
+        return cfg_call(api, FX_FILE_CLOSE, 0u, &req, sizeof(req));
     }
-    case PH_PLAYLIST_UNBIND:
-        return fx_sdk_platform(&state.client, api, FX_BIND_CLOSE, state.file, 0, 0, 0, 0);
     case PH_UPDATE:
-        return list_update(api, state.active, state.failed);
+        return list_update_chunk(api, state.active, state.failed);
     case PH_POLL: {
         FxZ63MenuHandle handle = {state.row, 0u};
         return menu_call(api, FX_Z63_MENU2_EVENT, &handle, sizeof(handle));
@@ -550,45 +700,33 @@ static FxResult submit(const FxServiceModule *api) {
         FxZ63MenuHandle handle = {state.silent_row, 0u};
         return menu_call(api, FX_Z63_MENU2_EVENT, &handle, sizeof(handle));
     }
-    case PH_FILE_BIND:
-        return fx_sdk_open(&state.client, api, WAV_FILE_BINDING, WAV_FILE_VERSION);
     case PH_FILE_OPEN: {
         FxFileRequest req;
         zero_bytes(&req, sizeof(req));
         req.mode = FX_FILE_READ_ONLY;
-        const char *prefix = state.short_file ? WAV_SHORT_DIR : WAV_LONG_DIR;
-        uint32_t pos = 0u;
-        for (uint32_t i = 0u; prefix[i]; ++i) req.name[pos++] = prefix[i];
-        const char *name = state.names[state.load_target - 1u];
-        for (uint32_t i = 0u; pos + 1u < sizeof(req.name) && name[i]; ++i) req.name[pos++] = name[i];
-        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_OPEN, 0,
-                               &req, sizeof(req));
+        build_wav_rel_path(req.name, state.load_target);
+        return cfg_call(api, FX_FILE_OPEN, 0u, &req, sizeof(req));
     }
     case PH_FILE_READ: {
         const uint32_t want = wav_want(&state.wav);
         if (!want) {
-            /* Nothing left to ask for: trailing bytes too short for a frame are dropped. */
             wav_finish(&state.wav);
             state.phase = PH_FILE_CLOSE;
         } else {
             FxFileRequest req;
             zero_bytes(&req, sizeof(req));
-            req.handle = state.file_handle;
+            req.handle = state.wav_file;
             req.bytes = want;
-            return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_READ, 0,
-                                   &req, sizeof(req));
+            return cfg_call(api, FX_FILE_READ, 0u, &req, sizeof(req));
         }
         /* fall through */
     }
     case PH_FILE_CLOSE: {
         FxFileRequest req;
         zero_bytes(&req, sizeof(req));
-        req.handle = state.file_handle;
-        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.file, FX_FILE_CLOSE, 0,
-                               &req, sizeof(req));
+        req.handle = state.wav_file;
+        return cfg_call(api, FX_FILE_CLOSE, 0u, &req, sizeof(req));
     }
-    case PH_FILE_UNBIND:
-        return fx_sdk_platform(&state.client, api, FX_BIND_CLOSE, state.file, 0, 0, 0, 0);
     case PH_SRV_OPEN:
         return fx_sdk_open(&state.client, api, plugin.service, plugin.version);
     case PH_SRV_PUBLISH: {
@@ -654,48 +792,27 @@ static FxResult submit(const FxServiceModule *api) {
         copy_bytes(upd.options[1], wav_silent_on, sizeof(upd.options[1]));
         return menu_call(api, FX_Z63_MENU2_UPDATE, &upd, sizeof(upd));
     }
-    case PH_CFG_BIND:
-        return fx_sdk_open(&state.client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
-    case PH_CFG_RD_OPEN: {
-        FxFileRequest req;
-        z502_cfg_zero(&req, sizeof(req));
-        req.mode = FX_FILE_READ_ONLY;
-        z502_cfg_name(&req, plugin.cfg);
-        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
-    }
-    case PH_CFG_RD_READ: {
-        FxFileRequest req;
-        z502_cfg_zero(&req, sizeof(req));
-        req.handle = state.cfg_file;
-        req.bytes = Z502_CFG_BYTES;
-        return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
-    }
-    case PH_CFG_RD_CLOSE: {
-        FxFileRequest req;
-        z502_cfg_zero(&req, sizeof(req));
-        req.handle = state.cfg_file;
-        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
-    }
     case PH_CFG_WR_OPEN: {
         FxFileRequest req;
         z502_cfg_zero(&req, sizeof(req));
         req.mode = FX_FILE_WRITE_TRUNCATE;
         z502_cfg_name(&req, plugin.cfg);
-        return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
+        return cfg_call(api, FX_FILE_OPEN, 0u, &req, sizeof(req));
     }
     case PH_CFG_WRITE: {
         Z502CfgWrite w;
         z502_cfg_zero(&w, sizeof(w));
         w.req.handle = state.cfg_file;
         w.req.bytes = Z502_CFG_BYTES;
-        z502_cfg_encode(w.record, plugin.cfg, state.active, state.volume, state.silent_sound);
-        return cfg_call(api, FX_FILE_WRITE, &w, sizeof(w));
+        const uint32_t key = state.active ? wav_name_key(state.names[state.active - 1u]) : 0u;
+        z502_cfg_encode(w.record, plugin.cfg, key, state.volume, state.silent_sound);
+        return cfg_call(api, FX_FILE_WRITE, 0u, &w, sizeof(w));
     }
     case PH_CFG_WR_CLOSE: {
         FxFileRequest req;
         z502_cfg_zero(&req, sizeof(req));
         req.handle = state.cfg_file;
-        return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
+        return cfg_call(api, FX_FILE_CLOSE, 0u, &req, sizeof(req));
     }
     }
     return FX_STATE;
@@ -727,17 +844,77 @@ static void silent_failed_finish(void) {
     }
 }
 
+static void finish_dir_scan(void) {
+    sort_discovered();
+    if (!state.booted) {
+        state.booted = 1u;
+        state.phase = PH_CFG_RD_OPEN;
+    } else {
+        begin_list_update();
+    }
+}
+
 static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
     switch (state.phase) {
+    case PH_MENU:
+        if (reply->result != FX_OK || !reply->value[0]) return 0;
+        state.menu = reply->value[0];
+        state.phase = PH_REGISTER;
+        return 1;
+    case PH_REGISTER:
+        if (reply->result != FX_OK || !reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
+        state.row = (uint32_t)reply->value[0];
+        state.phase = PH_REGISTER_SILENT;
+        return 1;
+    case PH_REGISTER_SILENT:
+        if (reply->result != FX_OK || !reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
+        state.silent_row = (uint32_t)reply->value[0];
+        state.phase = PH_CFG_BIND;
+        return 1;
     case PH_CFG_BIND:
         if (reply->result == FX_OK && reply->value[0]) {
             state.cfg = reply->value[0];
-            state.phase = PH_CFG_RD_OPEN;
+            state.file_count = 0u;
+            state.scan_dir_idx = 0u;
+            state.phase = PH_DIR_OPEN;
         } else {
             state.cfg = 0u;
-            state.phase = PH_UPDATE;
+            state.file_count = 0u;
+            state.booted = 1u;
+            begin_list_update();
+        }
+        return 1;
+    case PH_DIR_OPEN:
+        if (reply->result == FX_OK && reply->value[0]) {
+            state.dir_handle = reply->value[0];
+            state.phase = PH_DIR_NEXT;
+            return 1;
+        }
+        if (++state.scan_dir_idx < WAV_DIR_COUNT) {
+            state.phase = PH_DIR_OPEN;
+        } else {
+            finish_dir_scan();
+        }
+        return 1;
+    case PH_DIR_NEXT:
+        if (reply->result == FX_OK && reply->bytes == sizeof(FxFileDirectoryEntry)) {
+            FxFileDirectoryEntry de;
+            copy_bytes(&de, reply->data, sizeof(de));
+            char name[WAV_NAME_CHARS + 1u];
+            if (accept_dirent(&de, name)) record_discovered(name, (uint8_t)state.scan_dir_idx);
+            if (state.file_count >= WAV_MAX_FILES) state.phase = PH_DIR_CLOSE;
+            return 1;
+        }
+        state.phase = PH_DIR_CLOSE;
+        return 1;
+    case PH_DIR_CLOSE:
+        state.dir_handle = 0u;
+        if (state.file_count < WAV_MAX_FILES && ++state.scan_dir_idx < WAV_DIR_COUNT) {
+            state.phase = PH_DIR_OPEN;
+        } else {
+            finish_dir_scan();
         }
         return 1;
     case PH_CFG_RD_OPEN:
@@ -745,15 +922,14 @@ static int consume(const FxServiceReply *reply) {
             state.cfg_file = reply->value[0];
             state.phase = PH_CFG_RD_READ;
         } else {
-            state.phase = PH_UPDATE; /* absent or unreadable: start Off */
+            begin_list_update();
         }
         return 1;
     case PH_CFG_RD_READ: {
         uint32_t v[3] = {0u, 0u, 0u};
         if (reply->result == FX_OK && reply->bytes <= FX_SERVICE_BYTES &&
             z502_cfg_decode(reply->data, reply->bytes, plugin.cfg, v) &&
-            v[0] <= WAV_MAX_FILES && v[1] >= 1u && v[1] <= FX_Z502_WAV_VOLUME_MAX &&
-            v[2] <= 1u) {
+            v[1] >= 1u && v[1] <= FX_Z502_WAV_VOLUME_MAX && v[2] <= 1u) {
             state.restore_v[0] = v[0];
             state.restore_v[1] = v[1];
             state.restore_v[2] = v[2];
@@ -763,14 +939,12 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     }
     case PH_CFG_RD_CLOSE:
-        /* Read and validation are complete. A rejected read-only close is
-         * not allowed to suppress the menu or discard a checksummed value. */
         state.cfg_file = 0u;
         if (state.have_restore) {
             state.have_restore = 0u;
             wav_restore_apply();
         } else {
-            state.phase = PH_UPDATE;
+            begin_list_update();
         }
         return 1;
     case PH_CFG_WR_OPEN:
@@ -797,79 +971,12 @@ static int consume(const FxServiceReply *reply) {
         }
         state.phase = PH_POLL;
         return 1;
-    case PH_MENU:
-        if (reply->result != FX_OK || !reply->value[0]) return 0;
-        state.menu = reply->value[0];
-        state.phase = PH_REGISTER;
-        return 1;
-    case PH_REGISTER:
-        if (reply->result != FX_OK || !reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
-        state.row = (uint32_t)reply->value[0];
-        state.phase = PH_REGISTER_SILENT;
-        return 1;
-    case PH_REGISTER_SILENT:
-        if (reply->result != FX_OK || !reply->value[0] || reply->value[0] > UINT32_MAX) return 0;
-        state.silent_row = (uint32_t)reply->value[0];
-        state.manifest_len = 0u;
-        state.manifest_bad = 0u;
-        state.short_dir = 0u;
-        state.short_file = 0u;
-        state.phase = PH_PLAYLIST_BIND;
-        return 1;
-    case PH_PLAYLIST_BIND:
-        if (reply->result != FX_OK || !reply->value[0]) {
-            default_playlist();
-            state.file = 0u;
-            state.phase = PH_CFG_BIND;
-            return 1;
-        }
-        state.file = reply->value[0];
-        state.phase = PH_PLAYLIST_OPEN;
-        return 1;
-    case PH_PLAYLIST_OPEN:
-        if (reply->result != FX_OK || !reply->value[0]) {
-            if (!state.short_dir) {
-                state.short_dir = 1u; /* VFAT-name-limited drivers can still use 8.3 SND/. */
-                state.phase = PH_PLAYLIST_OPEN;
-                return 1;
-            }
-            default_playlist();
-            state.phase = PH_PLAYLIST_UNBIND;
-            return 1;
-        }
-        if (reply->value[0] > UINT32_MAX) return 0;
-        state.file_handle = (uint32_t)reply->value[0];
-        state.phase = PH_PLAYLIST_READ;
-        return 1;
-    case PH_PLAYLIST_READ:
-        if (reply->result != FX_OK || reply->bytes > WAV_MANIFEST_CHUNK) {
-            state.manifest_bad = 1u;
-            state.phase = PH_PLAYLIST_CLOSE;
-            return 1;
-        }
-        if (!reply->bytes) {
-            state.phase = PH_PLAYLIST_CLOSE;
-            return 1;
-        }
-        if (reply->bytes > WAV_MANIFEST_MAX - state.manifest_len) {
-            state.manifest_bad = 1u;
-            state.phase = PH_PLAYLIST_CLOSE;
-            return 1;
-        }
-        copy_bytes(state.manifest + state.manifest_len, reply->data, reply->bytes);
-        state.manifest_len += reply->bytes;
-        return 1;
-    case PH_PLAYLIST_CLOSE:
-        state.phase = PH_PLAYLIST_UNBIND;
-        return 1;
-    case PH_PLAYLIST_UNBIND:
-        state.file = 0u;
-        state.file_handle = 0u;
-        finish_playlist();
-        state.phase = PH_CFG_BIND;
-        return 1;
-    case PH_UPDATE:
+    case PH_UPDATE: {
         if (reply->result != FX_OK) return 0;
+        const uint32_t total = list_total_items();
+        state.list_offset += FX_Z63_MENU2_LIST_CHUNK;
+        if (state.list_offset < total) return 1;
+        state.list_offset = 0u;
         if (state.restore_silent) {
             state.restore_silent = 0u;
             state.silent_candidate = 1u;
@@ -884,6 +991,7 @@ static int consume(const FxServiceReply *reply) {
             state.phase = PH_POLL;
         }
         return 1;
+    }
     case PH_POLL: {
         if (reply->result == FX_EMPTY) {
             if (state.cfg_dirty && state.cfg && state.cfg_tries < 3u) {
@@ -898,14 +1006,14 @@ static int consume(const FxServiceReply *reply) {
         FxZ63Menu2Event ev;
         if (reply->bytes != sizeof(ev)) return 0;
         copy_bytes(&ev, reply->data, sizeof(ev));
-        const uint32_t count = state.file_count + 2u;
-        const uint32_t volume_choice = count - 1u;
-        if (ev.handle != state.row || ev.reserved || ev.event != 1u || ev.value >= count)
+        const uint32_t total = list_total_items();
+        const uint32_t volume_choice = total - 1u;
+        if (ev.handle != state.row || ev.reserved || ev.event != 1u || ev.value >= total)
             return 0;
         if (ev.value == volume_choice) {
             state.volume_candidate = state.volume >= FX_Z502_WAV_VOLUME_MAX ? 1u : state.volume + 1u;
             state.volume_failed = 0u;
-            state.failed = 0u;
+            state.failed = FAIL_NONE;
             if (state.service) {
                 state.volume_job = VOL_UI;
                 state.phase = PH_VOL_SET;
@@ -913,7 +1021,18 @@ static int consume(const FxServiceReply *reply) {
                 state.volume = state.volume_candidate;
                 state.cfg_dirty = state.cfg ? 1u : 0u;
                 state.cfg_tries = 0u;
-                state.phase = PH_UPDATE;
+                begin_list_update();
+            }
+            return 1;
+        }
+        /* Empty-folder hint clicked: trigger a fresh folder rescan. */
+        if (!state.file_count && ev.value == 1u) {
+            if (state.cfg) {
+                state.file_count = 0u;
+                state.scan_dir_idx = 0u;
+                state.phase = PH_DIR_OPEN;
+            } else {
+                begin_list_update();
             }
             return 1;
         }
@@ -922,18 +1041,23 @@ static int consume(const FxServiceReply *reply) {
         if (!ev.value) {
             state.want = 0u;
             state.active = 0u;
-            state.failed = 0u;
+            state.failed = FAIL_NONE;
             state.cfg_dirty = state.cfg ? 1u : 0u;
             state.cfg_tries = 0u;
-            state.phase = state.service ? PH_SRV_CLEAR : PH_UPDATE;
+            if (state.service) state.phase = PH_SRV_CLEAR;
+            else begin_list_update();
+            return 1;
+        }
+        if (!state.cfg) {
+            load_failed(FAIL_READ);
             return 1;
         }
         state.want = ev.value;
-        state.failed = 0u;
+        state.failed = FAIL_NONE;
+        state.read_err = 0u;
         state.load_target = ev.value;
-        state.short_file = 0u;
         wav_reset(&state.wav);
-        state.phase = PH_FILE_BIND;
+        state.phase = PH_FILE_OPEN;
         return 1;
     }
     case PH_POLL_SILENT: {
@@ -966,26 +1090,12 @@ static int consume(const FxServiceReply *reply) {
         }
         return 1;
     }
-    case PH_FILE_BIND:
-        if (reply->result != FX_OK || !reply->value[0]) {
-            load_failed();
-            return 1;
-        }
-        state.file = reply->value[0];
-        state.phase = PH_FILE_OPEN;
-        return 1;
     case PH_FILE_OPEN:
         if (reply->result != FX_OK || !reply->value[0]) {
-            if (state.short_dir && !state.short_file) {
-                state.short_file = 1u;
-                state.phase = PH_FILE_OPEN;
-                return 1;
-            }
-            wav_fail(&state.wav);
-            state.phase = PH_FILE_UNBIND;
+            load_failed(FAIL_READ);
             return 1;
         }
-        state.file_handle = (uint32_t)reply->value[0];
+        state.wav_file = reply->value[0];
         state.phase = PH_FILE_READ;
         return 1;
     case PH_FILE_READ:
@@ -995,26 +1105,23 @@ static int consume(const FxServiceReply *reply) {
             if (state.wav.state == WS_DONE || state.wav.state == WS_FAIL) state.phase = PH_FILE_CLOSE;
             return 1;
         }
-        /* Zero bytes at the end of the file: a data chunk cut short is accepted if it has audio. */
         if (reply->result == FX_OK && state.wav.state == WS_DATA && state.wav.out_bytes >= 8u)
             wav_finish(&state.wav);
-        else
+        else {
+            if (reply->result != FX_OK) state.read_err = 1u;
             wav_fail(&state.wav);
+        }
         state.phase = PH_FILE_CLOSE;
         return 1;
     case PH_FILE_CLOSE:
-        state.phase = PH_FILE_UNBIND;
-        return 1;
-    case PH_FILE_UNBIND:
-        state.file = 0u;
-        state.file_handle = 0u;
+        state.wav_file = 0u;
         if (state.wav.state == WS_DONE && state.wav.out_bytes >= 8u) {
             state.truncated = state.wav.truncated ? 1u : 0u;
             state.volume_job = VOL_PUBLISH;
             state.volume_candidate = state.volume;
             state.phase = state.service ? PH_VOL_SET : PH_SRV_OPEN;
         } else {
-            load_failed();
+            load_failed(state.read_err ? FAIL_READ : FAIL_FORMAT);
         }
         return 1;
     case PH_SRV_OPEN:
@@ -1023,7 +1130,7 @@ static int consume(const FxServiceReply *reply) {
                 state.open_for_silent = 0u;
                 silent_failed_finish();
             } else {
-                load_failed();
+                load_failed(FAIL_SERVICE);
             }
             return 1;
         }
@@ -1039,47 +1146,40 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     case PH_SRV_PUBLISH:
         if (reply->result != FX_OK) {
-            load_failed();
+            load_failed(FAIL_SERVICE);
             return 1;
         }
         state.phase = PH_SRV_QUERY;
         return 1;
     case PH_SRV_QUERY: {
-        /* Confirm the camera really applied this sound before the menu shows its name. */
         WavsStatus st;
         if (reply->result != FX_OK || reply->bytes != sizeof(st)) {
-            load_failed();
+            load_failed(FAIL_SERVICE);
             return 1;
         }
         copy_bytes(&st, reply->data, sizeof(st));
         if (st.v1.configured != 1u || st.v1.allowed != 1u || st.v1.selected != 1u ||
             st.v1.active != 1u || st.reason != WAVS_READY || st.play != WAVS_AT_ONCE) {
-            load_failed();
+            load_failed(FAIL_SERVICE);
             return 1;
         }
         state.phase = PH_SRV_PREVIEW;
         return 1;
     }
     case PH_SRV_PREVIEW:
-        /* The sound is active already; a Port that cannot audition does not undo the choice. */
         if (!state.restoring && state.cfg) {
             state.cfg_dirty = 1u;
             state.cfg_tries = 0u;
         }
         state.want = state.load_target;
         state.active = state.load_target;
-        state.failed = 0u;
-        if (state.restore_silent) {
-            /* The main list must show the restored slot before PH_UPDATE
-             * enables the independent silent-mode row. */
-            state.phase = PH_UPDATE;
-        } else {
-            state.restoring = 0u;
-            state.phase = PH_UPDATE;
-        }
+        state.failed = FAIL_NONE;
+        if (!state.restore_silent) state.restoring = 0u;
+        begin_list_update();
         return 1;
     case PH_SRV_CLEAR:
-        state.phase = (state.service && !state.silent_sound) ? PH_SRV_CLOSE : PH_UPDATE;
+        if (state.service && !state.silent_sound) state.phase = PH_SRV_CLOSE;
+        else begin_list_update();
         return 1;
     case PH_SRV_CLOSE:
         if (reply->result != FX_OK) return 0;
@@ -1088,12 +1188,12 @@ static int consume(const FxServiceReply *reply) {
             state.close_for_silent = 0u;
             state.phase = PH_UPDATE_SILENT;
         } else {
-            state.phase = PH_UPDATE;
+            begin_list_update();
         }
         return 1;
     case PH_VOL_SET:
         if (!volume_reply_valid(reply, state.volume_candidate)) {
-            load_failed();
+            load_failed(FAIL_SERVICE);
             return 1;
         }
         state.phase = PH_VOL_GET;
@@ -1114,19 +1214,18 @@ static int consume(const FxServiceReply *reply) {
             state.volume_failed = 1u;
             state.phase = PH_VOL_ROLLBACK;
         } else {
-            load_failed();
+            load_failed(FAIL_SERVICE);
         }
         return 1;
     case PH_VOL_ROLLBACK:
         if (volume_reply_valid(reply, state.volume)) {
-            state.phase = PH_UPDATE;
+            begin_list_update();
         } else {
-            load_failed();
+            load_failed(FAIL_SERVICE);
         }
         return 1;
     case PH_VOL_PREVIEW:
-        /* SET and GET already confirmed the new level; an unavailable audition does not undo it. */
-        state.phase = PH_UPDATE;
+        begin_list_update();
         return 1;
     case PH_SILENT_SET:
         if (!silent_reply_valid(reply, state.silent_candidate)) {
@@ -1166,9 +1265,6 @@ static int consume(const FxServiceReply *reply) {
     return 0;
 }
 
-/* STOP may clear the last reply before entry. Do not wait for it or replay
- * an outstanding mutation. Close known bindings, then drain the priority
- * queue. The Port owns final detach/panic even if the grace window expires. */
 static FxResult stop(const FxServiceModule *api) {
     state.stopping = 1u;
     state.client.pending = 0u;
@@ -1176,13 +1272,12 @@ static FxResult stop(const FxServiceModule *api) {
     if (state.service) {
         handle = state.service;
         state.service = 0u;
-    } else if (state.file) {
-        handle = state.file;
-        state.file = 0u;
     } else if (state.cfg) {
         handle = state.cfg;
         state.cfg = 0u;
         state.cfg_file = 0u;
+        state.dir_handle = 0u;
+        state.wav_file = 0u;
     } else if (state.menu) {
         handle = state.menu;
         state.menu = 0u;
