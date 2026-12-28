@@ -135,6 +135,20 @@
       "source_dir": "plugins/orientation"
     },
     {
+      "name": "precapture",
+      "id": "precap",
+      "feature": "z502.precapture",
+      "version": "0.2.0",
+      "menu": "precapture",
+      "required_services": [
+        "z63.menu",
+        "camera.photo.raw_precapture",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/precapture"
+    },
+    {
       "name": "rec_beep",
       "id": "recbeep",
       "feature": "z502.rec_beep",
