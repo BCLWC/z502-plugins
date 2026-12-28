@@ -7,10 +7,13 @@
 #include "cube.h"
 #include "recipes.h"
 #include "grade_fit.h"
+#include "log.h"
 
 #define FOLDER "LUTS\\"
-enum { LOOK_MS = 250, WATCH_MS = 1000 };
-enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 5 };
+enum { LOOK_MS = 250, WATCH_MS = 1000, LOG_MS = 250, QUIET_MS = 3000 };     /* QUIET: nothing is written while photos are taken */
+enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 6 };
+enum { LOG_FILES = 999, SAVE_TRIES = 3 };
+#define ALREADY_THERE 0x80000002u           /* the camera's answer when a new file has the name of an old one */
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
 _Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit the list");
@@ -18,9 +21,11 @@ _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 enum { NOT_AS_SHOWN = 2 };
 enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
-             SERVICE, FIT, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE };
-enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH };
+             SERVICE, FIT, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE, RESTORE,
+             LOG, SAVE_BIND, SAVE_OPEN, SAVE_WRITE, SAVE_CLOSE, SAVE_DONE };
+enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH, LOGGING };
 enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED, VIEW_ENDING };
+enum LogView { LOG_FINE, LOG_GONE, LOG_MISSING, LOG_FAILED, LOG_CARD, LOG_FULL };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
@@ -28,7 +33,7 @@ static struct {
     enum Phase phase;
     enum Job job;
     enum Note note;
-    uint64_t menu, files, file, service;
+    uint64_t menu, files, file, service, card, out;
     uint32_t owner, generation, stopping, tries;
     uint32_t row, list_at, want;            /* want: the last row that was chosen, or NONE */
     uint32_t active, chosen, failed;        /* recipe + 1, 0: none */
@@ -45,6 +50,15 @@ static struct {
     uint32_t interrupted;                   /* the recipe that was loading when the mode was changed */
     uint32_t held;                          /* the camera has something for live view: a preview, or memory for it */
     enum View view;                         /* why it is off */
+    uint32_t loaded;                        /* the camera has something of a recipe, also a part of one */
+    uint32_t log, logging;                  /* wanted; the camera records */
+    uint32_t from;                          /* the next entry to ask for */
+    uint64_t asked, grown;                  /* ms: the last time, and the last time that there was something */
+    enum LogView log_view, wrong;           /* why it is off; what went wrong while saving */
+    uint32_t save_tries, no_card, mark;     /* mark: begin with the UTF-8 mark */
+    uint32_t saves;                         /* the number of the last log file that is known */
+    LutLog lines;
+    struct { FxFileRequest file; char text[FX_SERVICE_BYTES - sizeof(FxFileRequest)]; } write;
     ColorLutStatus status;
     char cube_name[2][RECIPE_FILE];         /* what cube[] holds */
     Recipes recipes;
@@ -84,6 +98,7 @@ static uint32_t rows(void) { return 1u + s.recipes.count + (s.recipes.count ? (u
 static uint32_t mode_row(void) { return s.recipes.count ? s.recipes.count + 1u : NONE; }
 static uint32_t live_row(void) { return s.recipes.count ? s.recipes.count + 2u : NONE; }
 static uint32_t load_row(void) { return s.recipes.count ? s.recipes.count + 3u : 1u; }
+static uint32_t log_row(void) { return s.recipes.count ? s.recipes.count + 6u : NONE; }
 
 static int fast(void) { return s.fast && s.floats && !s.no_hardware; }
 /* costs nothing in the fast mode, so it is on there unless somebody said otherwise */
@@ -134,6 +149,12 @@ static void last_row(Text t) {
     if (!s.status.skip) add(t, add_number(t, add(t, at, " "), s.status.last_us / 1000u), "ms");
 }
 
+static void log_label(Text t) {
+    static const char *const why[] = {"off", "switched off", "not here", "failed", "card error", "too many files"};
+    const uint32_t at = add(t, add(t, 2u, "Log: "), s.log ? "on" : why[s.log_view]);
+    if (s.lines.photo && (s.log || !s.log_view)) add(t, add_number(t, add(t, at, ", "), s.lines.photo), " photos");
+}
+
 static void label(uint32_t i, Text t) {
     const uint32_t n = s.recipes.count, busy = s.phase == LIST && s.job == RECIPE ? s.chosen : 0u;
     t[0] = i <= n && i == s.active ? '*' : ' ';
@@ -150,6 +171,7 @@ static void label(uint32_t i, Text t) {
         add(t, add(t, 2u, "Live view: "), s.live ? "on" : why[s.view]);
     }
     else if (i == load_row()) add(t, 2u, n ? "Reload list" : "Load list");
+    else if (i == log_row()) log_label(t);
     else if (i == n + 4u) count_row(t);
     else last_row(t);
 }
@@ -187,10 +209,11 @@ static void next(void) {
     else if (s.files) s.phase = FILES_DONE;
     else if (s.job == RECIPE) s.phase = s.service ? BEGIN : SERVICE;
     else if (s.job == STATUS) s.phase = s.service ? QUERY : SERVICE;
-    /* Closing makes the camera use its own colours and gives back all memory. */
-    else if (s.service && !s.active) s.phase = SERVICE_DONE;
+    /* Closing makes the camera use its own colours and gives back all memory. It also ends the log. */
+    else if (s.service && !s.active && !s.log && !s.logging) s.phase = SERVICE_DONE;
+    else if (s.service && !s.active && s.loaded) s.phase = RESTORE;
     /* the switch was used while a recipe was loading, or the camera could not do it */
-    else if (s.service && s.live != s.held) { s.phase = LIVE; s.built = 0; }
+    else if (s.service && s.active && s.live != s.held) { s.phase = LIVE; s.built = 0; }
     else show_list();
 }
 
@@ -210,6 +233,30 @@ static void turn_live(void) {
     s.live_set = 1u;
     s.view = VIEW_FINE;
     s.built = 0;
+}
+
+static int unsaved(void) { return s.lines.at < s.lines.count || s.lines.lost; }
+
+static void turn_log(void) {
+    s.log = !s.log;
+    s.log_view = LOG_FINE;
+    if (!s.log) return;
+    s.save_tries = s.no_card = 0;
+    if (s.logging) return;                  /* it has not even ended */
+    s.from = 0;
+    if (!unsaved()) lut_log_begin(&s.lines);
+}
+
+/* What the log needs now, while there is nothing else to do. 0: nothing */
+static int log_next(void) {
+    if ((s.log && s.now - s.asked >= LOG_MS) || (!s.log && s.logging)) s.phase = s.service ? LOG : SERVICE;
+    else if (!unsaved()) return 0;
+    else if (s.no_card) { lut_log_drop(&s.lines); return 0; }
+    else if (s.log && s.now - s.grown < QUIET_MS) return 0;
+    else { s.wrong = LOG_FINE; s.phase = SAVE_BIND; }
+    s.job = LOGGING;
+    s.tries = 0;
+    return 1;
 }
 
 /* The other mode, with the recipe that is in use or was about to be. */
@@ -236,6 +283,7 @@ static void choose(uint32_t row) {
         if (s.active && s.service) s.phase = LIVE;
         return;
     }
+    if (row == log_row()) { turn_log(); next(); return; }
     if (row > load_row()) s.job = STATUS;
     else {
         s.note = FINE;
@@ -395,6 +443,28 @@ static FxResult submit(const FxServiceModule *api) {
         return bind(api, s.service, COLOR_LUT_QUERY, 0, 0u);
     case SERVICE_DONE:
         return close(api, s.service);
+    case RESTORE:
+        return bind(api, s.service, COLOR_LUT_RESTORE, 0, 0u);
+    case LOG: {
+        const ColorLutLog v = {s.log, s.from};
+        return bind(api, s.service, COLOR_LUT_LOG, &v, sizeof(v));
+    }
+    case SAVE_BIND:
+        return fx_sdk_open(&s.client, api, "card.files", 1u);
+    case SAVE_OPEN:
+        /* Always a new file: READ_WRITE cannot open one that exists, what is written over an existing file can be lost
+         * at power-off, and exFAT cards refuse to empty one. */
+        file.mode = FX_FILE_CREATE_EXCLUSIVE;
+        copy(file.name, "LUT_000.CSV", 12u);
+        for (uint32_t i = 6u, n = s.saves + 1u; i > 3u; --i, n /= 10u) file.name[i] = (char)('0' + n % 10u);
+        return bind(api, s.card, FX_FILE_OPEN, &file, sizeof(file));
+    case SAVE_WRITE:
+        return bind(api, s.card, FX_FILE_WRITE, &s.write, (uint32_t)sizeof(s.write.file) + s.write.file.bytes);
+    case SAVE_CLOSE:
+        file.handle = s.out;
+        return bind(api, s.card, FX_FILE_CLOSE, &file, sizeof(file));
+    case SAVE_DONE:
+        return close(api, s.card);
     }
     return FX_STATE;
 }
@@ -521,9 +591,124 @@ static int watch(const FxServiceReply *reply) {
     return 1;
 }
 
+/* ---- log ---- */
+static void log_rests(void) { s.job = IDLE; s.phase = POLL; }
+
+static void log_ends(enum LogView why) {
+    s.log = s.logging = 0;
+    s.log_view = why;
+    s.job = IDLE;
+    next();
+}
+
+static void saved(void) {
+    if (!s.wrong) s.save_tries = 0;
+    else if (++s.save_tries < SAVE_TRIES) s.grown = s.now;      /* later again */
+    else {
+        lut_log_drop(&s.lines);
+        s.no_card = 1u;
+        s.log = 0;
+        s.log_view = s.wrong;
+    }
+    s.job = IDLE;
+    next();
+}
+
+static void save_leaves(void) {
+    s.tries = 0;
+    if (s.out) s.phase = SAVE_CLOSE;
+    else if (s.card) s.phase = SAVE_DONE;
+    else saved();
+}
+
+static void next_lines(void) {
+    uint32_t n = 0;
+    if (s.mark) { copy(s.write.text, "\xef\xbb\xbf", 3u); n = 3u; s.mark = 0; }
+    n += lut_log_text(&s.lines, s.write.text + n, (uint32_t)sizeof(s.write.text) - n);
+    s.write.file = (FxFileRequest){.handle = s.out, .bytes = n};
+    if (n) s.phase = SAVE_WRITE;
+    else save_leaves();
+}
+
+static int log_page(const FxServiceReply *reply) {
+    static ColorLutLogPage page;
+    const uint32_t head = (uint32_t)offsetof(ColorLutLogPage, entry);
+    if (reply->bytes < head || reply->bytes > sizeof(page)) return 0;
+    copy(&page, reply->data, reply->bytes);
+    if (page.count > COLOR_LUT_LOG_PAGE || reply->bytes != head + page.count * sizeof(page.entry[0]) || !page.next) return 0;
+    lut_log_put(&s.lines, page.entry, page.count, page.lost);
+    if (page.count || page.lost) s.grown = s.now;
+    s.from = page.next;
+    s.asked = s.now;
+    s.logging = page.on;
+    if (page.count == COLOR_LUT_LOG_PAGE) return 1;             /* more */
+    log_rests();
+    if (!s.log) next();
+    return 1;
+}
+
+static int log_answer(const FxServiceReply *reply) {
+    const uint32_t result = reply->result;
+    const int fine = result == FX_OK, saving = s.phase >= SAVE_BIND;
+    if (result == FX_BUSY && s.tries++ < TRIES) return 1;
+    s.tries = 0;
+    if (!saving && !fine) {
+        log_ends(result == FX_STALE || result == FX_INTERRUPTED ? LOG_GONE :
+                 s.phase == SERVICE || result == FX_ARGUMENT ? LOG_MISSING : LOG_FAILED);
+        return 1;
+    }
+    switch (s.phase) {
+    case SERVICE:
+        if (!(s.service = reply->value[0])) return 0;
+        s.phase = LOG;
+        return 1;
+    case LOG:
+        return log_page(reply);
+    case SAVE_BIND:
+        if (!fine || !reply->value[0]) break;
+        s.card = reply->value[0];
+        s.phase = SAVE_OPEN;
+        if (s.saves < LOG_FILES) return 1;
+        s.wrong = LOG_FULL;
+        s.save_tries = SAVE_TRIES;
+        break;
+    case SAVE_OPEN:
+        if (result == FX_IO && (uint32_t)reply->value[3] == ALREADY_THERE) {
+            if (++s.saves < LOG_FILES) return 1;                /* the next number */
+            s.wrong = LOG_FULL;
+            s.save_tries = SAVE_TRIES;
+            break;
+        }
+        if (!fine || !reply->value[0]) break;
+        s.out = reply->value[0];
+        ++s.saves;
+        s.mark = s.lines.head = 1u;
+        next_lines();
+        return 1;
+    case SAVE_WRITE:
+        if (fine && reply->value[0] == s.write.file.bytes) { next_lines(); return 1; }
+        s.save_tries = SAVE_TRIES;                              /* a part may be there: not a second time */
+        break;
+    case SAVE_CLOSE:
+        s.out = 0;
+        if (fine) { save_leaves(); return 1; }
+        break;
+    case SAVE_DONE:
+        s.card = 0;
+        saved();
+        return 1;
+    default:
+        return 0;
+    }
+    if (!s.wrong) s.wrong = LOG_CARD;
+    save_leaves();
+    return 1;
+}
+
 /* 0: nothing sensible can be done, leave. The Port then takes everything back. */
 static int consume(const FxServiceReply *reply) {
     if (s.looking) return look(reply);
+    if (s.job == LOGGING) return log_answer(reply);
     if (s.job == WATCH) {
         const int done = watch(reply);
         if (done != NOT_AS_SHOWN) return done;
@@ -536,12 +721,14 @@ static int consume(const FxServiceReply *reply) {
         if (s.ignored) { s.ignored = 0; s.phase = LIST; s.list_at = 0; return 1; }
         /* only the last of several quick choices counts */
         if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
+        else if (log_next()) return 1;
         else if (s.active && s.service && s.now - s.watched >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
         return 1;
     }
     if (reply->result == FX_BUSY && s.tries++ < TRIES) return 1;
     /* already closed is as good */
     const int closed = reply->result == FX_STALE && (s.phase == FILES_DONE || s.phase == SERVICE_DONE);
+    if (reply->result != FX_OK && s.phase == RESTORE) { s.phase = SERVICE_DONE; return 1; }     /* does the same */
     if (reply->result != FX_OK && !closed) {
         if (s.phase <= POLL || s.phase == FILES_DONE || s.phase == SERVICE_DONE) return 0;
         error(reply->result);
@@ -608,6 +795,7 @@ static int consume(const FxServiceReply *reply) {
         break;
     case BEGIN:
     case CHUNK:
+        s.loaded = 1u;
         next_chunk();
         break;
     case COMMIT:
@@ -618,6 +806,7 @@ static int consume(const FxServiceReply *reply) {
         if (s.phase == COMMIT) {
             if (s.status.active_crc32 != s.crc || s.status.active_grid != grid()) return 0;
             s.active = s.chosen;
+            lut_log_name(&s.lines, s.crc, s.recipes.item[s.active - 1u].name);
         }
         if (s.live && s.active) { s.phase = LIVE; s.built = 0; break; }
         s.job = IDLE;
@@ -644,11 +833,17 @@ static int consume(const FxServiceReply *reply) {
     }
     case SERVICE_DONE:
         s.service = 0;
-        s.held = 0;
+        s.held = s.loaded = s.logging = 0;
+        next();
+        break;
+    case RESTORE:
+        s.held = s.loaded = 0;
         next();
         break;
     case FIT:
         break;
+    default:
+        return 0;
     }
     if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);
     return 1;
@@ -656,10 +851,10 @@ static int consume(const FxServiceReply *reply) {
 
 /* STOP may clear the last reply before entry. Do not wait for it. Close one binding for each call, the colours first. */
 static FxResult stop(const FxServiceModule *api) {
-    uint64_t *const open[] = {&s.service, &s.files, &s.menu};
+    uint64_t *const open[] = {&s.service, &s.files, &s.card, &s.menu};
     s.stopping = 1u;
     s.client.pending = 0;
-    for (uint32_t i = 0; i < 3u; ++i) {
+    for (uint32_t i = 0; i < 4u; ++i) {
         const uint64_t handle = *open[i];
         *open[i] = 0;
         if (handle) return close(api, handle);

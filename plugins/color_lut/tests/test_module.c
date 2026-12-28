@@ -17,8 +17,9 @@ int main(void) { puts("skipped: SDK with port_color_lut.h required"); return 0; 
 #undef same
 #undef is_space
 #include "../grade_fit.c"
+#include "../log.c"
 
-enum { MENU_TOKEN = 51, ROW = 7, FILES_TOKEN = 60, LUT_TOKEN = 89 };
+enum { MENU_TOKEN = 51, ROW = 7, FILES_TOKEN = 60, LUT_TOKEN = 89, CARD_TOKEN = 97 };
 static FxServiceExchange ex;
 static FxServiceModule api;
 #define Q ex.request
@@ -46,7 +47,17 @@ static void put_cube(const char *name, int n, double gain) {
     free(text);
 }
 
+/* the log file. Written only while no photo was taken for a while, or after the log was switched off */
+static char *book;
+static size_t book_size;                    /* the text of all files, one after another */
+static uint32_t card_bound, book_open, writes, books;       /* books: the files 1..books are on the card */
+static uint64_t last_photo;
+
 /* ---- camera ---- */
+static ColorLutLogEntry taken[COLOR_LUT_LOG_KEPT];
+static uint32_t last_taken, recording, log_asks, restores;
+static uint32_t no_log;                     /* the answer of a Port without the log */
+static uint32_t switched;                   /* the main switch is off: the answer of the binding of before */
 static uint8_t table[33 * 33 * 33 * 6], in_use[sizeof(table)];
 static uint32_t staged, want_bytes, use_bytes, use_crc, lut_bound, menu_bound, commits, swap;
 static ColorLutStatus cam;
@@ -68,7 +79,57 @@ static int refused(uint32_t op) {
     --fail_times;
     return 1;
 }
-enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE };
+enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE,
+       OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
+
+static void photo(void) {
+    last_photo = api.time_ms;
+    if (!recording) return;
+    const uint32_t mode = !use_bytes ? 0 : use_bytes == 800 ? 2 : 1;
+    ++last_taken;
+    ColorLutLogEntry e = {.number = last_taken, .start_ms = (uint32_t)api.time_ms, .encode_us = 30000, .lut_us = mode == 1 ? 500000 : 0,
+        .size = 5568 | 3712u << 16, .crc32 = mode ? use_crc : 0, .buffer = last_taken, .path = COLOR_LUT_PATH_MAIN, .mode = (uint8_t)mode,
+        .result = mode == 1 ? COLOR_LUT_SKIP_NONE : COLOR_LUT_RESULT_PLAIN};
+    taken[last_taken % COLOR_LUT_LOG_KEPT] = e;
+}
+
+static uint32_t answer_card(FxServiceReply *a) {
+    FxFileRequest f;
+    assert(card_bound);
+    assert(Q.bytes >= sizeof(f));
+    memcpy(&f, Q.data, sizeof(f));
+    if (Q.arg[2] == FX_FILE_OPEN) {
+        /* as the camera does it: never an old file */
+        assert(!book_open && Q.bytes == sizeof(f) && f.mode == FX_FILE_CREATE_EXCLUSIVE && !f.handle && !f.bytes);
+        assert(strlen(f.name) == 11 && !strncmp(f.name, "LUT_", 4) && !strcmp(f.name + 7, ".CSV"));
+        const uint32_t number = (uint32_t)atoi(f.name + 4);
+        assert(number && number <= 999);
+        if (refused(OP_SAVE_OPEN)) return fail_result;
+        if (number <= books) { a->value[3] = 0x80000002u; return FX_IO; }
+        books = number;
+        book_open = 1;
+        a->value[0] = 9;
+        return FX_OK;
+    }
+    assert(book_open && f.handle == 9);
+    if (Q.arg[2] == FX_FILE_CLOSE) {
+        assert(Q.bytes == sizeof(f));
+        if (refused(OP_SAVE_CLOSE)) { if (fail_result != FX_BUSY) book_open = 0; return fail_result; }
+        book_open = 0;
+        return FX_OK;
+    }
+    assert(Q.arg[2] == FX_FILE_WRITE && f.bytes && Q.bytes == sizeof(f) + f.bytes);
+    assert(!s.log || api.time_ms - last_photo >= 2900);
+    if (refused(OP_SAVE_WRITE)) return fail_result;
+    if (refused(OP_SAVE_SHORT)) f.bytes /= 2;
+    book = realloc(book, book_size + f.bytes + 1);
+    memcpy(book + book_size, Q.data + sizeof(f), f.bytes);
+    a->value[0] = f.bytes;
+    book_size += f.bytes;
+    book[book_size] = 0;
+    ++writes;
+    return FX_OK;
+}
 
 static uint32_t answer(FxServiceReply *a) {
     const uint32_t op = (uint32_t)Q.arg[0];
@@ -82,19 +143,30 @@ static uint32_t answer(FxServiceReply *a) {
             a->value[0] = FILES_TOKEN;
             return FX_OK;
         }
+        if (!strcmp((char *)Q.data, "card.files")) {
+            assert(!card_bound && Q.arg[1] == 1);
+            if (refused(OP_SAVE_BIND)) return fail_result;
+            card_bound = 1;
+            a->value[0] = CARD_TOKEN;
+            return FX_OK;
+        }
         assert(!strcmp((char *)Q.data, COLOR_LUT_NAME) && Q.arg[1] == COLOR_LUT_VERSION && !lut_bound);
         if (refused(OP_LUT)) return fail_result;
+        if (switched) return FX_INTERRUPTED;
         lut_bound = 1;
         a->value[0] = LUT_TOKEN;
         return FX_OK;
     }
     if (op == FX_BIND_CLOSE) {
+        /* the answer to the same request got lost before the end */
+        if (s.stopping && ((Q.arg[1] == LUT_TOKEN && !lut_bound) || (Q.arg[1] == CARD_TOKEN && !card_bound))) return FX_STALE;
         if (Q.arg[1] == LUT_TOKEN) {
             assert(lut_bound);
-            held = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
+            held = recording = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
             return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
         }
         if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
+        if (Q.arg[1] == CARD_TOKEN) { assert(card_bound); card_bound = book_open = 0; return FX_OK; }
         assert(Q.arg[1] == MENU_TOKEN && menu_bound);
         menu_bound = 0;
         return FX_OK;
@@ -161,7 +233,33 @@ static uint32_t answer(FxServiceReply *a) {
         a->bytes = (uint32_t)n;
         return FX_OK;
     }
+    if (Q.arg[1] == CARD_TOKEN) return answer_card(a);
     assert(Q.arg[1] == LUT_TOKEN && lut_bound);
+    if (switched) { held = recording = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0; return switched; }
+    if (Q.arg[2] == COLOR_LUT_LOG) {
+        ColorLutLog c;
+        ColorLutLogPage p = {0};
+        assert(Q.bytes == sizeof(c));
+        memcpy(&c, Q.data, sizeof(c));
+        assert(c.on <= 1);
+        ++log_asks;
+        if (no_log) return no_log;
+        if (refused(OP_LOG)) return fail_result;
+        p.on = recording = c.on;
+        p.next = c.from && c.from <= last_taken ? c.from : last_taken + 1;
+        if (last_taken + 1 - p.next > COLOR_LUT_LOG_KEPT) { p.lost = last_taken + 1 - p.next - COLOR_LUT_LOG_KEPT; p.next += p.lost; }
+        while (p.next <= last_taken && p.count < COLOR_LUT_LOG_PAGE) p.entry[p.count++] = taken[p.next++ % COLOR_LUT_LOG_KEPT];
+        a->bytes = (uint32_t)(offsetof(ColorLutLogPage, entry) + p.count * sizeof(*p.entry));
+        memcpy(a->data, &p, a->bytes);
+        return FX_OK;
+    }
+    if (Q.arg[2] == COLOR_LUT_RESTORE) {
+        assert(!Q.bytes);
+        if (refused(OP_RESTORE)) return fail_result;
+        ++restores;
+        held = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = was_table = 0;
+        goto status;
+    }
     if (Q.arg[2] == COLOR_LUT_STAGE_BEGIN) {
         ColorLutBegin b;
         assert(Q.bytes == sizeof(b));
@@ -274,6 +372,10 @@ static void start(void) {
     memset(&view, 0, sizeof(view));
     view_asks = view_gone = 0;
     cam.cache_bytes = 1u << 20;
+    free(book);
+    book = 0;
+    book_size = card_bound = book_open = writes = books = recording = last_taken = log_asks = restores = no_log = switched = 0;
+    last_photo = 0;
     lut_bound = menu_bound = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
     waiting = 0;
@@ -457,11 +559,240 @@ static void fast_mode(void) {
     assert(cam.active_grid == 1 && !view.on);
 }
 
+static unsigned count_of(const char *what) {
+    unsigned n = 0;
+    for (const char *p = book; p && (p = strstr(p, what)); ++p) ++n;
+    return n;
+}
+static unsigned entries(void) { assert(count_of("\xef\xbb\xbfphoto,start_ms") == count_of("photo,start_ms")); return count_of("\n") - count_of("photo,start_ms"); }
+static void shots(unsigned n, uint32_t every) { while (n--) { photo(); rest(every); } }
+
+static void logs(void) {
+    enum { ONE_ = 1, DARK, MODE_, LIVE_, RELOAD, COUNTS, LAST, LOG_ };
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n[Dark]\nshadow=4\n");
+    start();
+    s.fast = 1;
+    pick(1);
+    expect(LOG_, "  Log: off");
+    rest(5000);
+    assert(!log_asks && !lut_bound && !book);
+    /* the camera's own colours: nothing but the log is used of the service */
+    pick(LOG_);
+    expect(LOG_, "  Log: on");
+    expect(0, "* Off");
+    rest(1000);
+    assert(recording && lut_bound && !use_bytes && log_asks < 8);
+    shots(20, 100);
+    assert(!writes);
+    rest(4000);
+    assert(writes && entries() == 20 && books == 1 && count_of("photo,start_ms") == 1 && count_of(",main,off,,") == 20 && !memcmp(book, "\xef\xbb\xbfphoto,", 9));
+    expect(LOG_, "  Log: on, 20 photos");
+    const uint32_t wrote = writes;
+    rest(10000);
+    assert(writes == wrote && !card_bound && !book_open);       /* nothing new, nothing to do */
+
+    /* recipes, both modes, and off again without an end of the log */
+    pick(ONE_);
+    assert(use_bytes == 800 && view.on);
+    rest(300);
+    shots(5, 100);
+    pick(MODE_);
+    assert(use_bytes == 17 * 17 * 17 * 6 && !view.on);
+    shots(3, 700);
+    pick(LIVE_);
+    assert(view.on);
+    pick(0);
+    expect(0, "* Off");
+    assert(lut_bound && !use_bytes && !held && restores == 1 && recording);
+    shots(2, 100);
+    rest(4000);
+    assert(entries() == 30 && count_of(",main,fast,\"One\",0.0,") == 5 && count_of(",main,exact,\"One\",500.0,") == 3 && count_of(",main,off,,") == 22);
+    assert(strstr(book, "\r\n30,") && count_of("photo,start_ms") == books && books == 2);
+    /* a new list closes the service, the log goes on */
+    pick(RELOAD);
+    rest(300);
+    assert(lut_bound && recording);
+    shots(1, 100);
+    /* off: written at once, and everything is given back */
+    pick(LOG_);
+    rest(200);
+    expect(LOG_, "  Log: off, 31 photos");
+    assert(entries() == 31 && !recording && !lut_bound && !card_bound);
+    /* on again: a new series */
+    photo();
+    pick(LOG_);
+    rest(300);
+    shots(2, 100);
+    rest(4000);
+    expect(LOG_, "  Log: on, 2 photos");
+    assert(entries() == 33 && count_of("photo,start_ms") == books && count_of("\r\n1,") == 2);
+    /* another card, with files on it */
+    book_size = 0;
+    books = 40;
+    shots(1, 100);
+    rest(4000);
+    assert(entries() == 1 && books == 41 && !memcmp(book, "\xef\xbb\xbfphoto,", 9));
+
+    /* more pictures than the camera keeps, while the module cannot ask */
+    for (int i = 0; i < 150; ++i) photo();
+    rest(5000);
+    assert(entries() == 130 && count_of(",,,lost 22\r\n") == 1);
+    /* the main switch: the recipe and the log end, the lines are still written */
+    static const uint32_t gone[] = {FX_STALE, FX_INTERRUPTED};
+    for (int i = 0; i < 2; ++i) for (int with = 0; with < 2; ++with) for (uint32_t at = 0; at < 1100; at += 130) {
+        pick(with ? DARK : 0u);
+        rest(300);
+        shots(2, 300);
+        const unsigned had = count_of(",main,");
+        rest(at);                       /* so that sometimes the log finds out, and sometimes the watch */
+        switched = gone[i];
+        rest(4000);
+        expect(0, with ? "* Off (switched off)" : "* Off");
+        expect(LOG_, "  Log: switched off");
+        assert(!lut_bound && !recording && !use_bytes && !card_bound && count_of(",main,") == had + 2);
+        switched = 0;
+        pick(LOG_);
+        rest(300);
+        expect(LOG_, "  Log: on");
+        assert(recording);
+    }
+    /* busy for a while is nothing */
+    static const uint32_t busy[] = {OP_LOG, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_CLOSE};
+    for (unsigned i = 0; i < sizeof(busy) / sizeof(*busy); ++i) {
+        const unsigned had = count_of(",main,");
+        shots(1, 20);
+        fail(busy[i], FX_BUSY, 40);
+        rest(5000);
+        assert(!fail_times && count_of(",main,") >= had + 1 && count_of(",main,") <= had + 1 && s.log);
+    }
+    /* the card is not ready: later again, up to a point */
+    static const uint32_t early[] = {OP_SAVE_BIND, OP_SAVE_OPEN};
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned had = count_of(",main,");
+        shots(2, 20);
+        fail(early[i], FX_IO, 2);
+        rest(20000);
+        assert(!fail_times && count_of(",main,") == had + 2 && s.log && !card_bound);
+        shots(2, 20);
+        fail(early[i], FX_IO, 3);
+        while (fail_times) assert(!step());
+        photo();                        /* still on its way when the log gives up */
+        rest(20000);
+        assert(!fail_times && count_of(",main,") == had + 2 && !s.log && !card_bound && !recording && !lut_bound);
+        expect(LOG_, "  Log: card error");
+        pick(LOG_);
+        rest(300);
+        assert(recording);
+    }
+    /* a full card: no second time, a part may be there */
+    for (int part = 0; part < 2; ++part) {
+        shots(2, 20);
+        fail(part ? OP_SAVE_SHORT : OP_SAVE_WRITE, FX_IO, 1);
+        const uint32_t had = writes;
+        rest(20000);
+        assert(!fail_times && writes == had + (uint32_t)part && !s.log && !card_bound && !book_open);
+        expect(LOG_, "  Log: card error");
+        pick(LOG_);
+        rest(300);
+    }
+    shots(1, 20);
+    fail(OP_SAVE_CLOSE, FX_IO, 1);
+    rest(20000);
+    assert(!fail_times && !card_bound && !book_open && s.log && !unsaved());
+    /* all numbers are taken: found out while looking for one, and known from the last file */
+    for (int i = 0; i < 2; ++i) {
+        books = s.saves = i ? 998 : 0;
+        if (!i) books = 999;
+        const uint32_t had = writes;
+        shots(1, 20);
+        rest(20000);
+        if (i) { assert(writes > had && books == 999 && s.log); shots(1, 20); rest(20000); }
+        else assert(writes == had);
+        expect(LOG_, "  Log: too many files");
+        assert(!s.log && !book_open && !lut_bound && !card_bound);
+        books = s.saves = 0;
+        pick(LOG_);
+        rest(300);
+        assert(recording);
+    }
+    pick(LOG_);
+    rest(300);
+
+    /* an older Port says so once, and recipes work as before */
+    static const uint32_t no[] = {FX_ARGUMENT, FX_CAPABILITY};
+    for (int i = 0; i < 2; ++i) {
+        no_log = no[i];
+        pick(i ? ONE_ : 0u);
+        pick(LOG_);
+        rest(1000);
+        expect(LOG_, i ? "  Log: failed" : "  Log: not here");
+        expect(i ? ONE_ : 0, i ? "* One" : "* Off");
+        assert(lut_bound == (uint32_t)i && (!i || use_bytes));
+        const uint32_t asked = log_asks;
+        rest(3000);
+        assert(log_asks == asked);
+    }
+    no_log = 0;
+    pick(0);
+    assert(!lut_bound);
+    fail(OP_LUT, FX_STATE, 1);
+    pick(LOG_);
+    rest(300);
+    expect(LOG_, "  Log: not here");
+    /* RESTORE is refused: closing does the same, then the log goes on */
+    pick(LOG_);
+    pick(ONE_);
+    fail(OP_RESTORE, FX_IO, 1);
+    pick(0);
+    rest(500);
+    expect(0, "* Off");
+    assert(!fail_times && lut_bound && recording && !use_bytes && s.log);
+    /* a recipe that fails leaves nothing in the camera */
+    fail(OP_CHUNK, FX_IO, 1);
+    pick(ONE_);
+    expect(0, "* Off (failed)");
+    assert(!staged && lut_bound && recording);
+    /* twice in a hurry is once, as for the other rows */
+    press(LOG_); press(LOG_);
+    assert(!run());
+    rest(300);
+    assert(!s.log && !recording && !lut_bound);
+    pick(LOG_);
+    rest(300);
+    assert(recording);
+    /* off, and on again after any time: no photo is forgotten */
+    book_size = 0;
+    for (unsigned at = 0; at < 60; ++at) {
+        shots(1, 20);
+        press(LOG_);
+        while (s.log) assert(!step());
+        for (unsigned i = 0; i < at; ++i) assert(!step());
+        press(LOG_);
+        assert(!run());
+        rest(300);
+        assert(s.log && recording);
+    }
+    rest(4000);
+    assert(count_of(",main,") == 60 && !count_of("lost"));
+    /* while a recipe is loading */
+    s.cube[0].grid = s.cube[1].grid = 0;
+    press(ONE_);
+    while (s.phase != READ) assert(!step());
+    press(LOG_);
+    assert(!run());
+    rest(300);
+    expect(ONE_, "* One");
+    assert(!s.log && !recording && use_bytes && lut_bound);
+    pick(0);
+    assert(!lut_bound);
+}
+
 int main(void) {
     static LutRaw one, two;
     static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n"
                                "[Tones]\nshadow=-3\n[Gone]\nbase=GONE.CUBE\n[Broken]\nstyle=BAD.CUBE\n[Swapped]\nbase=TWO.CUBE\nstyle=ONE.CUBE\nstyle_strength=50\n";
-    enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, MODE_, LIVE_, RELOAD, COUNTS };
+    enum { ONE_ = 1, BOTH, TONES, GONE, BROKEN, SWAPPED, MODE_, LIVE_, RELOAD, COUNTS, LOG_ = COUNTS + 2 };
     start();
     pick(1);
     expect(0, "* Off (no RECIPES.TXT)");
@@ -474,7 +805,7 @@ int main(void) {
     put_cube("TWO.CUBE", 33, 0.5);
     put_file("BAD.CUBE", "LUT_3D_SIZE 2\n0 0 0\nx\n");
     pick(1);
-    assert(shown_rows == 12 && !lut_bound && !commits);
+    assert(shown_rows == 13 && !lut_bound && !commits);
     expect(MODE_, "  Mode: exact");
     expect(LIVE_, "  Live view: off");
     expect(0, "* Off");
@@ -832,7 +1163,7 @@ int main(void) {
         press(ONE_);
         assert(!run() && commits == had && !lut_bound && !selected);
         expect(0, broken ? "* Off (list line 1)" : "* Off");
-        assert(shown_rows == (broken ? 2 : 12));
+        assert(shown_rows == (broken ? 2 : 13));
     }
     put_file("RECIPES.TXT", list);
     pick(1);
@@ -858,7 +1189,7 @@ int main(void) {
     put_file("RECIPES.TXT", "chroma=crcb\nlive_view=on\n[New]\nbase=ONE.CUBE\n");
     put_cube("ONE.CUBE", 9, 0.4);
     pick(RELOAD);
-    assert(shown_rows == 7 && !lut_bound && !use_bytes);
+    assert(shown_rows == 8 && !lut_bound && !use_bytes);
     pick(1);
     assert(use_bytes == 9 * 9 * 9 * 6 && swap == COLOR_LUT_SWAP_CHROMA && view.on);
     expect(3, "  Live view: on");
@@ -866,7 +1197,7 @@ int main(void) {
     for (int i = 0; i < RECIPE_MAX; ++i) snprintf(many + strlen(many), 40, "[R%d]\nshadow=1\n", i);
     put_file("RECIPES.TXT", many);
     pick(4);
-    assert(shown_rows == RECIPE_MAX + 6);
+    assert(shown_rows == RECIPE_MAX + 7);
     expect(RECIPE_MAX + 2, "  Live view: on");
     expect(RECIPE_MAX, "  R31");
     pick(RECIPE_MAX);
@@ -874,18 +1205,23 @@ int main(void) {
 
     /* STOP at any moment closes everything the module knows of. The answer to an open may be lost, the Port takes that back */
     put_file("RECIPES.TXT", list);
-    for (unsigned at = 0; at < 1500; at += at < 60 ? 1 : 37) {
+    for (unsigned logs_ = 0; logs_ < 2; ++logs_) for (unsigned at = 0; at < 1500; at += at < 60 ? 1 : 37) {
         start();
         press(1);
         assert(!run());
-        press(BOTH);
+        if (logs_) {
+            pick(LOG_);
+            rest(300);
+            for (int i = 0; i < 40; ++i) photo();
+            press(LOG_);
+        } else press(BOTH);
         for (unsigned i = 0; i < at; ++i) assert(!step());
         const int opening = Q.arg[0] == FX_BIND_OPEN;
         api.event = FX_EVENT_STOP;
         if (at & 1) ex.reply.sequence = 0;      /* the last answer got lost */
         int rc = 0;
-        for (int i = 0; i < 5 && !rc; ++i) rc = step();
-        assert(rc == -1 && !menu_bound && lut_bound + (uint32_t)files_bound <= (uint32_t)opening);
+        for (int i = 0; i < 6 && !rc; ++i) rc = step();
+        assert(rc == -1 && !menu_bound && lut_bound + (uint32_t)files_bound + card_bound <= (uint32_t)opening);
     }
 
     start();
@@ -897,6 +1233,7 @@ int main(void) {
     assert(fenestra_module_entry(&api.base) == 3);
     assert(fenestra_module_entry(0) == 1);
     fast_mode();
+    logs();
     printf("%u requests\n", steps);
     return 0;
 }
