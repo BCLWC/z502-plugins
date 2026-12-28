@@ -57,9 +57,9 @@ static FxResult submit(const FxServiceModule *api) {
         row.option_count = 2u;
 #endif
         copy_bytes(row.id, plugin.id, sizeof(row.id));
-        copy_bytes(row.title_zh, plugin.title, sizeof(row.title_zh));
+        copy_bytes(row.title_zh, plugin.title_zh[0] ? plugin.title_zh : plugin.title, sizeof(row.title_zh));
         copy_bytes(row.title_en, plugin.title, sizeof(row.title_en));
-        copy_bytes(row.help_zh, plugin.help, sizeof(row.help_zh));
+        copy_bytes(row.help_zh, plugin.help_zh[0] ? plugin.help_zh : plugin.help, sizeof(row.help_zh));
         copy_bytes(row.help_en, plugin.help, sizeof(row.help_en));
 #ifndef Z502_LIST_MENU
         text(row.options[0], "Off");

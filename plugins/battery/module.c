@@ -4,7 +4,8 @@
 const Plugin plugin = {
     "z502_battery", PORT_POWER_SERVICE, u"Battery", u"Read power source and available charge",
     PORT_POWER_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 5000u, 20,
-    "BATTERY.CFG"
+    "BATTERY.CFG",
+    u"电池状态", u"实时读取电源类型与剩余电量"
 };
 
 FxResult request(FxSdkClient *client, const FxServiceModule *api, uint64_t handle, uint32_t enable) {

@@ -110,7 +110,7 @@ static const uint16_t k_mode_labels[4][FX_Z63_MENU2_LIST_LABEL_UTF16 - 2u] = {
 static const uint16_t k_off_failed[FX_Z63_MENU2_LIST_LABEL_UTF16 - 2u] = u"关闭 (重试)";
 
 static const uint16_t k_tone_labels[3][FX_Z63_MENU2_LIST_LABEL_UTF16] = {
-    [FX_Z502_REC_BEEP_TONE_CLASSIC] = u"  音色: 经典 (高/双低)",
+    [FX_Z502_REC_BEEP_TONE_CLASSIC] = u"  音色: 标准 (高/双低)",
     [FX_Z502_REC_BEEP_TONE_DOUBLE]  = u"  音色: 双音 (升/降)",
     [FX_Z502_REC_BEEP_TONE_SINGLE]  = u"  音色: 单音 (高/低)",
 };
@@ -131,8 +131,8 @@ static const uint16_t k_vol_labels[5][FX_Z63_MENU2_LIST_LABEL_UTF16] = {
 };
 
 static const uint16_t k_preview_labels[2][FX_Z63_MENU2_LIST_LABEL_UTF16] = {
-    [FX_Z502_REC_BEEP_PREVIEW_START] = u"  试听: 开始音",
-    [FX_Z502_REC_BEEP_PREVIEW_STOP]  = u"  试听: 停止音",
+    [FX_Z502_REC_BEEP_PREVIEW_START] = u"  测试: 开始音",
+    [FX_Z502_REC_BEEP_PREVIEW_STOP]  = u"  测试: 停止音",
 };
 
 static void copy_mem(void *dst, const void *src, size_t n) {

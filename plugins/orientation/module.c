@@ -4,7 +4,8 @@
 const Plugin plugin = {
     "z502_orientation", ORIENTATION_NAME, u"Video orientation", u"New movies only. Off uses the stock matrix.",
     ORIENTATION_VERSION, FX_Z63_MENU_PLACE_CAT_VIDEO, 0u, 10,
-    "ORIENT.CFG"
+    "ORIENT.CFG",
+    u"视频方向标记", u"仅对新录视频生效，关闭使用默认方向"
 };
 
 const Label choices[] = {

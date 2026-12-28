@@ -53,8 +53,11 @@ static void handle_request(void) {
             if (cmd == FX_Z63_MENU2_REGISTER) { a->result = FX_OK; a->value[0] = g_next_row++; return; }
             if (cmd == FX_Z63_MENU2_LIST_SET) { g_list_updates++; a->result = FX_OK; return; }
             if (cmd == FX_Z63_MENU2_EVENT) {
-                uint32_t rh = 0u;
-                memcpy(&rh, q->data, sizeof(rh));
+                FxZ63MenuHandle mh;
+                assert(q->bytes == sizeof(mh));
+                memcpy(&mh, q->data, sizeof(mh));
+                assert(mh.reserved == 0u);
+                const uint32_t rh = mh.handle;
                 if (g_ev_head != g_ev_tail && g_ev_queue[g_ev_head & 7u].handle == rh) {
                     MockEv e = g_ev_queue[g_ev_head++ & 7u];
                     FxZ63Menu2Event ev = { .handle = e.handle, .event = 1u, .value = e.value };

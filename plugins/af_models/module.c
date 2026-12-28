@@ -29,15 +29,15 @@ static const struct {
     uint16_t help_en[FX_Z63_MENU2_HELP_UTF16];
 } k_rows[AF_MODELS_SLOTS] = {
     { "z502_afm_bird", 10, u"鸟类模型 (744)", u"Bird model (744)",
-      u"热切换卡内鸟类 Z8M1/PCNNP 模型；选原厂恢复 ROM", u"Hot-swap Bird Z8M1/PCNNP model from card" },
+      u"热切换卡内鸟类模型，选内置恢复默认", u"Hot-swap Bird Z8M1/PCNNP model from card" },
     { "z502_afm_animal", 11, u"动物模型 (740)", u"Animal model (740)",
-      u"热切换卡内动物 Z8M1/PCNNP 模型；选原厂恢复 ROM", u"Hot-swap Animal Z8M1/PCNNP model from card" },
+      u"热切换卡内动物模型，选内置恢复默认", u"Hot-swap Animal Z8M1/PCNNP model from card" },
     { "z502_afm_plane", 12, u"飞机模型 (754)", u"Airplane model (754)",
-      u"热切换卡内飞机 Z8M1/PCNNP 模型；选原厂恢复 ROM", u"Hot-swap Airplane Z8M1/PCNNP model from card" },
+      u"热切换卡内飞机模型，选内置恢复默认", u"Hot-swap Airplane Z8M1/PCNNP model from card" },
     { "z502_afm_people", 13, u"人物模型 (700)", u"People model (700)",
-      u"热切换卡内人物 Z8M1/PCNNP 模型；选原厂恢复 ROM", u"Hot-swap People Z8M1/PCNNP model from card" },
-    { "z502_afm_veh", 14, u"车辆模型 (750)", u"Vehicle model (750)",
-      u"热切换卡内车辆 Z8M1/PCNNP 模型；选原厂恢复 ROM", u"Hot-swap Vehicle Z8M1/PCNNP model from card" },
+      u"热切换卡内人物模型，选内置恢复默认", u"Hot-swap People Z8M1/PCNNP model from card" },
+    { "z502_afm_veh", 14, u"交通工具模型 (750)", u"Vehicle model (750)",
+      u"热切换卡内交通模型，选内置恢复默认", u"Hot-swap Vehicle Z8M1/PCNNP model from card" },
 };
 
 static struct {
@@ -116,22 +116,22 @@ static FxResult submit_update_list(const FxServiceModule *api, uint32_t slot) {
     chunk.count = chunk.total;
     chunk.selected = sel;
     if (sstate == AF_MODELS_REQUESTED)
-        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  原厂模型 (加载中...)");
+        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  内置模型 (加载中...)");
     else if (sstate == AF_MODELS_RESTORE_PENDING)
-        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  原厂模型 (恢复中...)");
+        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  内置模型 (恢复中...)");
     else if (sstate == AF_MODELS_FAILED)
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16,
-                sel == 0u ? u"* 原厂模型 (上次失败)" : u"  原厂模型 (上次失败)");
+                sel == 0u ? u"* 内置模型 (上次失败)" : u"  内置模型 (上次失败)");
     else if (sstate == AF_MODELS_NOT_READY)
-        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"* 原厂模型 (IPU未就绪)");
+        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"* 内置模型 (IPU未准备)");
     else
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16,
-                sel == 0u ? u"* 原厂模型 / Stock" : u"  原厂模型 / Stock");
+                sel == 0u ? u"* 内置模型 / Stock" : u"  内置模型 / Stock");
     for (uint32_t i = 0u; i < n; ++i) {
         put_stem(chunk.labels[1u + i], FX_Z63_MENU2_LIST_LABEL_UTF16,
                  (sel == 1u + i) ? '*' : ' ', st.slot_files[slot][i]);
     }
-    put_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  刷新卡内模型 / Refresh");
+    put_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  重新扫描卡内模型");
     return menu_call(api, FX_Z63_MENU2_LIST_SET, &chunk, sizeof(chunk));
 }
 
@@ -244,8 +244,10 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case PH_STATUS:
         return svc_call(api, AF_MODELS_STATUS, 0, 0u);
-    case PH_POLL:
-        return menu_call(api, FX_Z63_MENU2_EVENT, &st.handles[st.poll_slot], sizeof(st.handles[0]));
+    case PH_POLL: {
+        FxZ63MenuHandle h = { st.handles[st.poll_slot], 0u };
+        return menu_call(api, FX_Z63_MENU2_EVENT, &h, sizeof(h));
+    }
     default:
         return FX_ARGUMENT;
     }
@@ -368,9 +370,11 @@ static int consume(const FxServiceReply *r) {
         advance_idle();
         return 1;
     case PH_APPLY:
-        if (r->result == FX_OK && r->bytes == sizeof(AfModelsStatus)) {
+        if (r->bytes == sizeof(AfModelsStatus)) {
             __builtin_memcpy(&st.status, r->data, sizeof(st.status));
             st.status_valid = 1u;
+        }
+        if (r->result == FX_OK && r->bytes == sizeof(AfModelsStatus)) {
             st.poll_status_needed = 1u;
             st.list_dirty_mask |= 1u << st.apply_slot;
         } else {

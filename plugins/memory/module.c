@@ -4,7 +4,8 @@
 const Plugin plugin = {
     "z502_memory", PORT_MEMORY_SERVICE, u"Pool / max (KiB)", u"Lendable total / largest block. Query only.",
     PORT_MEMORY_VERSION, FX_Z63_MENU_PLACE_CAT_SYSTEM, 5000u, 30,
-    "MEMORY.CFG"
+    "MEMORY.CFG",
+    u"内存池状态 (KiB)", u"查看可用内存总量与最大连续空间"
 };
 
 FxResult request(FxSdkClient *client, const FxServiceModule *api, uint64_t handle, uint32_t enable) {
