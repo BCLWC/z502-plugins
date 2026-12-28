@@ -352,14 +352,18 @@ static void bad_status_shapes(void) {
     finish_status_update(1u, "Off", "On (RAW)");
 }
 
-static void stale_status(void) {
-    boot_off();
-    refresh_to_status();
-    response(FX_STALE, 0, 0, 0);
+/* The old handle has to be closed before the next open: Core returns a leased handle again. */
+static void expect_lost_service(void) {
+    expect(FX_BIND_CLOSE, SERVICE_TOKEN, 0u);
+    assert(!Q.bytes);
+    response(FX_OK, 0, 0, 0);
     step();
     expect_update(0u, "Off (unbound)", "On (no service)");
     ack_menu();
     expect_poll();
+}
+
+static void turn_on_again(void) {
     choose(1u);
     expect_open(RAW_PRECAPTURE_VERSION, RAW_PRECAPTURE_NAME);
     response(FX_OK, SERVICE_TOKEN, 0, 0);
@@ -367,6 +371,49 @@ static void stale_status(void) {
     RawPrecaptureStatus on = status(1u, RAW_PRECAPTURE_READY, RAW_PRECAPTURE_MODE_C15, 0u);
     successful_set(1u, &on);
     finish_status_update(1u, "Off", "On (RAW)");
+}
+
+static void stale_status(void) {
+    boot_off();
+    refresh_to_status();
+    response(FX_STALE, 0, 0, 0);
+    step();
+    expect_lost_service();
+    turn_on_again();
+}
+
+static void stale_set(void) {
+    boot_off();
+    choose(1u);
+    expect_set(1u);
+    response(FX_STALE, 0, 0, 0);
+    step();
+    expect_lost_service();
+    turn_on_again();
+}
+
+/* Fenestra master switch off (interrupted) and on again (stale), then back by itself. */
+static void master_switch(void) {
+    boot_off();
+    refresh_to_status();
+    response(FX_INTERRUPTED, 0, 0, 0);
+    step();
+    finish_status_update(0u, "Off (status ?)", "On (status ?)");
+    refresh_to_status();
+    response(FX_STALE, 0, 0, 0);
+    step();
+    expect_lost_service();
+    api.time_ms += plugin.refresh_ms;
+    response(FX_EMPTY, 0, 0, 0);
+    step();
+    expect_open(RAW_PRECAPTURE_VERSION, RAW_PRECAPTURE_NAME);
+    response(FX_OK, SERVICE_TOKEN, 0, 0);
+    step();
+    expect_status();
+    RawPrecaptureStatus off = status(0u, RAW_PRECAPTURE_READY, RAW_PRECAPTURE_MODE_C15, 0u);
+    reply_status(&off);
+    step();
+    finish_status_update(0u, "Off", "On");
 }
 
 static void modes(void) {
@@ -511,6 +558,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "unavailable")) unavailable();
     else if (!strcmp(test, "bad_status_shapes")) bad_status_shapes();
     else if (!strcmp(test, "stale_status")) stale_status();
+    else if (!strcmp(test, "stale_set")) stale_set();
+    else if (!strcmp(test, "master_switch")) master_switch();
     else if (!strcmp(test, "modes")) modes();
     else if (!strcmp(test, "stop_bound")) stop_bound();
     else if (!strcmp(test, "stop_during_set")) stop_during_set();
