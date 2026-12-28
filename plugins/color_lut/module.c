@@ -321,7 +321,7 @@ static FxResult submit(const FxServiceModule *api) {
         return fx_sdk_open(&s.client, api, FX_Z63_MENU_BINDING, FX_Z63_MENU_VERSION);
     case REGISTER: {
         static const uint16_t zh[] = u"\u8272\u5f69 LUT", en[] = u"Color LUT";
-        static const uint16_t help_zh[] = u"\u76f4\u51fa JPEG \u5957\u7528 LUTS/RECIPES.TXT \u91cc\u7684\u914d\u65b9";
+        static const uint16_t help_zh[] = u"\u76f4\u51fa JPEG \u5957\u7528 LUTS/RECIPES.TXT \u4e2d\u7684\u914d\u65b9";
         static const uint16_t help_en[] = u"JPEG photos: recipes of LUTS/RECIPES.TXT";
         FxZ63Menu2Row row = {0};
         _Static_assert(sizeof(zh) <= sizeof(row.title_zh) && sizeof(en) <= sizeof(row.title_en) &&
