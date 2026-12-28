@@ -19,10 +19,10 @@ static void acceptable(const ColorLutGrade *g) {
     assert((g->flags & 1u) && !(g->flags & ~3u) && !g->reserved0 && !g->reserved1);
     for (int r = 0; r < 9; r += 3) {
         assert(g->matrix[r] + g->matrix[r + 1] + g->matrix[r + 2] == 1024);
-        for (int k = 0; k < 3; ++k) assert(g->matrix[r + k] >= -4096 && g->matrix[r + k] <= 4096);
+        for (int k = 0; k < 3; ++k) assert(abs(g->matrix[r + k]) <= 4095);
     }
     for (int k = 0; k < 3; ++k) for (int i = 0; i < 65; ++i) assert(g->curve[k][i] <= 4095);
-    for (int k = 0; k < 6; ++k) for (int i = 0; i < 32; ++i) assert(abs(g->chroma[k][i]) <= (k < 4 ? 1024 : 512));
+    for (int k = 0; k < 6; ++k) for (int i = 0; i < 32; ++i) assert(abs(g->chroma[k][i]) <= 511);
 }
 /* mean distance in OKLab times 100 over an even grid */
 static double fit(LutRecipe q) {

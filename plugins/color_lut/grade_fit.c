@@ -174,7 +174,7 @@ static void fit_chroma(const GradeFit *f, ColorLutGrade *g) {
                 const float smooth = 4.0f * (at[before] + at[after]) - at[(i - 2u) & 31u] - at[(i + 2u) & 31u];
                 at[i] = (rhs[k][i] - edge[before] * at[before] - edge[i] * at[after] + 180.0f * smooth) / (diag[i] + 1080.0f);
             }
-        const int32_t top = k == 2u ? 512 : 1024;
+        const int32_t top = 511;      /* the registers have 10 signed bits */
         for (uint32_t i = 0; i < 32u; ++i) {
             const uint32_t j = (i + 1u) & 31u;
             const float du = (at[i] * ray_sin(j) - at[j] * ray_sin(i)) * (1.0f / RAY_DET) + (k == 0u ? 1.0f : 0.0f);
