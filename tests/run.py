@@ -215,6 +215,7 @@ WAV_CASES = ("cycle", "folder_scan", "empty_and_rescan", "paginated_many", "form
              "rates", "truncated", "bad_wav", "busy", "unavailable", "publish_refused",
              "query_mismatch", "query_refused", "preview_refused", "invalid_event", "stale",
              "stopping", "bad_api", "retry_limit", "close_error", "volume", "silent_sound",
+             "lost_off", "lost_choice", "lost_volume", "lost_silent", "lost_twice", "lost_master_off",
              "cfg_persist", "restore_by_name_hash", "restore_legacy_slot", "restore_with_silent",
              "restore_silent_only", "restore_failure_keeps", "cfg_no_bind", "cfg_corrupt",
              "cfg_short", "cfg_bad_value", "cfg_failure_not_saved", "cfg_read_close_error",
