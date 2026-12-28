@@ -28,6 +28,7 @@ static struct {
     uint64_t menu, service, cfg, cfg_file;
     uint32_t owner, generation, row, retries, stopping;
     uint32_t known, actual, reason, mode, inflight;
+    uint32_t marks, keeps, restores, fills, rejects;
     uint32_t refresh_due, cfg_dirty, cfg_tries, boot_want_on;
 } state;
 
@@ -78,6 +79,11 @@ static void remember_status(const RawPrecaptureStatus *status) {
     state.reason = status->reason;
     state.mode = status->mode;
     state.inflight = status->inflight;
+    state.marks = status->marks;
+    state.keeps = status->keeps;
+    state.restores = status->restores;
+    state.fills = status->fills;
+    state.rejects = status->rejects;
     if (state.failure == FAIL_STATUS) state.failure = FAIL_NONE;
     if (cmd == CMD_ON) {
         if (!state.actual) state.failure = FAIL_ON_NOT_ACTIVE;
@@ -233,6 +239,41 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     return 1;
 }
 
+static size_t append_str(char *buf, size_t pos, size_t cap, const char *s) {
+    while (*s && pos + 1u < cap) buf[pos++] = *s++;
+    buf[pos] = '\0';
+    return pos;
+}
+
+static size_t append_u32(char *buf, size_t pos, size_t cap, uint32_t v) {
+    char tmp[12];
+    size_t n = 0u;
+    do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < sizeof(tmp));
+    while (n && pos + 1u < cap) buf[pos++] = tmp[--n];
+    buf[pos] = '\0';
+    return pos;
+}
+
+static void format_diag(Label dst, const char *prefix) {
+    char buf[FX_Z63_MENU2_OPTION_UTF16];
+    size_t pos = 0u;
+    if (state.fills) {
+        pos = append_str(buf, pos, sizeof(buf), prefix);
+        pos = append_str(buf, pos, sizeof(buf), " f=");
+        pos = append_u32(buf, pos, sizeof(buf), state.fills);
+        (void)append_str(buf, pos, sizeof(buf), ")");
+    } else {
+        pos = append_str(buf, pos, sizeof(buf), "On (m");
+        pos = append_u32(buf, pos, sizeof(buf), state.marks);
+        pos = append_str(buf, pos, sizeof(buf), " k");
+        pos = append_u32(buf, pos, sizeof(buf), state.keeps);
+        pos = append_str(buf, pos, sizeof(buf), " r");
+        pos = append_u32(buf, pos, sizeof(buf), state.rejects);
+        (void)append_str(buf, pos, sizeof(buf), ")");
+    }
+    text(dst, buf);
+}
+
 static void labels(Label off, Label on, uint32_t *selected) {
     const int ready = state.reason == RAW_PRECAPTURE_READY;
     if (!state.service) {
@@ -259,9 +300,16 @@ static void labels(Label off, Label on, uint32_t *selected) {
     if (state.failure == FAIL_OFF_STILL_ON) text(on, "On (still on)");
     else if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) text(on, "On (route busy)");
     else if (!ready) text(on, "On (fault)");
-    else if (state.mode != RAW_PRECAPTURE_MODE_C15 && state.mode != RAW_PRECAPTURE_MODE_C30)
-        text(on, "On (wait mode)");
-    else text(on, state.inflight ? "On (in flight)" : "On (RAW)");
+    else if (state.mode != RAW_PRECAPTURE_MODE_C15 && state.mode != RAW_PRECAPTURE_MODE_C30) {
+        if (state.fills || state.rejects) format_diag(on, "On (w");
+        else text(on, "On (wait mode)");
+    } else if (state.inflight) {
+        text(on, "On (in flight)");
+    } else if (state.fills || state.rejects) {
+        format_diag(on, "On (RAW");
+    } else {
+        text(on, "On (RAW)");
+    }
 }
 
 static FxResult submit_cfg(const FxServiceModule *api) {
