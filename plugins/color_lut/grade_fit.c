@@ -131,26 +131,25 @@ static void forward(const ColorLutGrade *g, float r, float gr, float b, V3 out) 
     out[2] = unit((y + 1.772f * d[0]) * (1.0f / 255.0f));
 }
 
-static float score(const GradeFit *f, const ColorLutGrade *g) {
-    float sum = 0.0f;
-    for (uint32_t i = 0; i < FIT_TESTS; ++i) {
+static void score(GradeFit *f, const ColorLutGrade *g, uint32_t first, uint32_t end) {
+    if (!first) f->sum = 0.0f;
+    for (uint32_t i = first; i < end; ++i) {
         V3 c, lab;
         forward(g, f->test[i].r, f->test[i].g, f->test[i].b, c);
         oklab(c, lab);
         float d = 0.0f;
         for (uint32_t k = 0; k < 3u; ++k) d += (lab[k] - f->test[i].lab[k]) * (lab[k] - f->test[i].lab[k]);
-        sum += f->test[i].w * root(d);
+        f->sum += f->test[i].w * root(d);
     }
-    return sum;
 }
 
 /* ---- the hue sectors ----
  * A change of (Cb, Cr, Y) for each of the 32 borders, linear in between, so that there is no step from one sector to the
  * next. Least squares, smooth around the circle. */
-static void fit_chroma(const GradeFit *f, ColorLutGrade *g) {
-    float diag[32], edge[32], rhs[3][32];
-    for (uint32_t i = 0; i < 32u; ++i) { diag[i] = 80.0f; edge[i] = rhs[0][i] = rhs[1][i] = rhs[2][i] = 0.0f; }
-    for (uint32_t n = 0; n < FIT_COLORS; ++n) {
+static void collect_chroma(GradeFit *f, const ColorLutGrade *g, uint32_t first, uint32_t end) {
+    float *const diag = f->diag, *const edge = f->edge, (*const rhs)[32] = f->rhs;
+    if (!first) for (uint32_t i = 0; i < 32u; ++i) { diag[i] = 80.0f; edge[i] = rhs[0][i] = rhs[1][i] = rhs[2][i] = 0.0f; }
+    for (uint32_t n = first; n < end; ++n) {
         V3 c;
         matrix_and_curves(g, f->color[n].r, f->color[n].g, f->color[n].b, c);
         const float u = c[1], v = c[2];
@@ -163,6 +162,9 @@ static void fit_chroma(const GradeFit *f, ColorLutGrade *g) {
         const float off[3] = {f->color[n].u - u, f->color[n].v - v, f->color[n].y - c[0]};
         for (uint32_t k = 0; k < 3u; ++k) { rhs[k][i] += w * a * off[k]; rhs[k][j] += w * b * off[k]; }
     }
+}
+static void fit_chroma(const GradeFit *f, ColorLutGrade *g) {
+    const float *const diag = f->diag, *const edge = f->edge, (*const rhs)[32] = f->rhs;
     for (uint32_t k = 0; k < 3u; ++k) {
         float at[32];
         for (uint32_t i = 0; i < 32u; ++i) at[i] = 0.0f;
@@ -185,14 +187,13 @@ static void fit_chroma(const GradeFit *f, ColorLutGrade *g) {
 
 /* the sectors have moved grey a little: the curves bring it back */
 static void fit_grey(const GradeFit *f, ColorLutGrade *g) {
-    for (uint32_t round = 0; round < 6u; ++round)
-        for (uint32_t i = 0; i < FIT_GREYS; ++i) {
-            const float t = (float)i * (1.0f / 64.0f);
-            V3 c;
-            forward(g, t, t, t, c);
-            for (uint32_t k = 0; k < 3u; ++k)
-                g->curve[k][i] = (uint16_t)limited(g->curve[k][i] + nearest(0.65f * (f->grey[i][k] - c[k]) * 4095.0f), 0, 4095);
-        }
+    for (uint32_t i = 0; i < FIT_GREYS; ++i) {
+        const float t = (float)i * (1.0f / 64.0f);
+        V3 c;
+        forward(g, t, t, t, c);
+        for (uint32_t k = 0; k < 3u; ++k)
+            g->curve[k][i] = (uint16_t)limited(g->curve[k][i] + nearest(0.65f * (f->grey[i][k] - c[k]) * 4095.0f), 0, 4095);
+    }
 }
 
 /* ---- begin ---- */
@@ -289,76 +290,100 @@ static void add_color(GradeFit *f, uint32_t i, const LutBake *b, float r, float 
 }
 
 void grade_fit_begin(GradeFit *f, const LutBake *b) {
-    ColorLutGrade *g = &f->start;
-    *g = (ColorLutGrade){.matrix = {1024, 0, 0, 0, 1024, 0, 0, 0, 1024}, .flags = COLOR_LUT_GRADE_VALID};
-    for (uint32_t i = 0; i < 32u; ++i) g->chroma[0][i] = g->chroma[3][i] = 256;
-    for (uint32_t i = 0; i < FIT_GREYS; ++i) {
-        const float t = (float)i * (1.0f / 64.0f);
-        target(b, t, t, t, f->grey[i]);
-        for (uint32_t k = 0; k < 3u; ++k) g->curve[k][i] = (uint16_t)nearest(f->grey[i][k] * 4095.0f);
-    }
-    uint32_t seed = 0x26011337u;
-    for (uint32_t i = 0; i < 128u; ++i) {
-        V3 c;
-        for (uint32_t k = 0; k < 3u; ++k) { seed = seed * 1664525u + 1013904223u; c[k] = (float)(seed >> 16) * (1.0f / 65535.0f); }
-        add_test(f, i, b, c[0], c[1], c[2], 1.0f);
-    }
-    for (uint32_t i = 0; i < 8u; ++i) add_test(f, 128u + i, b, skin[i][0], skin[i][1], skin[i][2], 4.0f);
-    f->at = f->moved = 0u;
-    if (monochrome(b, g)) {
-        g->flags |= COLOR_LUT_GRADE_MONO;
-        for (uint32_t i = 0; i < 9u; ++i) g->matrix[i] = i % 3u == 0u ? 306 : i % 3u == 1u ? 601 : 117;
+    f->from = b;
+    f->prepared = f->at = f->moved = f->part = f->way = 0u;
+    f->seed = 0x26011337u;
+}
+
+/* what the steps need to know of the recipe, a part for each call */
+enum { PREPARE_TESTS = 32, PREPARE_COLORS = 72, FIRST = 128 / PREPARE_TESTS + 1, PREPARED = FIRST + 216 / PREPARE_COLORS + 1 };
+static void prepare_part(GradeFit *f) {
+    const LutBake *const b = f->from;
+    ColorLutGrade *const g = &f->start;
+    const uint32_t at = f->prepared++;
+    if (!at) {
+        *g = (ColorLutGrade){.matrix = {1024, 0, 0, 0, 1024, 0, 0, 0, 1024}, .flags = COLOR_LUT_GRADE_VALID};
+        for (uint32_t i = 0; i < 32u; ++i) g->chroma[0][i] = g->chroma[3][i] = 256;
+        for (uint32_t i = 0; i < FIT_GREYS; ++i) {
+            const float t = (float)i * (1.0f / 64.0f);
+            target(b, t, t, t, f->grey[i]);
+            for (uint32_t k = 0; k < 3u; ++k) g->curve[k][i] = (uint16_t)nearest(f->grey[i][k] * 4095.0f);
+        }
+        for (uint32_t i = 0; i < 8u; ++i) add_test(f, 128u + i, b, skin[i][0], skin[i][1], skin[i][2], 4.0f);
+    } else if (at < FIRST) {
+        for (uint32_t i = (at - 1u) * PREPARE_TESTS; i < at * PREPARE_TESTS; ++i) {
+            V3 c;
+            for (uint32_t k = 0; k < 3u; ++k) { f->seed = f->seed * 1664525u + 1013904223u; c[k] = (float)(f->seed >> 16) * (1.0f / 65535.0f); }
+            add_test(f, i, b, c[0], c[1], c[2], 1.0f);
+        }
+    } else if (at == FIRST) {
+        if (monochrome(b, g)) {
+            g->flags |= COLOR_LUT_GRADE_MONO;
+            for (uint32_t i = 0; i < 9u; ++i) g->matrix[i] = i % 3u == 0u ? 306 : i % 3u == 1u ? 601 : 117;
+            f->prepared = PREPARED;
+        } else {
+            first_matrix(b, g);
+            for (uint32_t i = 0; i < 8u; ++i) add_color(f, 216u + i, b, skin[i][0], skin[i][1], skin[i][2], 3.5f);
+        }
+        f->best = *g;
+        f->loss = 1e30f;
     } else {
-        first_matrix(b, g);
-        for (uint32_t i = 0; i < 216u; ++i)
+        for (uint32_t i = (at - FIRST - 1u) * PREPARE_COLORS; i < (at - FIRST) * PREPARE_COLORS; ++i)
             add_color(f, i, b, ((float)(i / 36u) + 0.48f) * (1.0f / 6.0f), ((float)(i / 6u % 6u) + 0.48f) * (1.0f / 6.0f),
                       ((float)(i % 6u) + 0.48f) * (1.0f / 6.0f), 1.0f);
-        for (uint32_t i = 0; i < 8u; ++i) add_color(f, 216u + i, b, skin[i][0], skin[i][1], skin[i][2], 3.5f);
     }
-    f->best = *g;
-    f->loss = 1e30f;
 }
 
 /* ---- step ---- */
-/* f->trial has a matrix: complete it, keep it when it is better */
-static int attempt(GradeFit *f) {
-    if (!(f->start.flags & COLOR_LUT_GRADE_MONO)) {
-        for (uint32_t i = 0; i < 3u * 65u; ++i) f->trial.curve[i / 65u][i % 65u] = f->start.curve[i / 65u][i % 65u];
-        fit_chroma(f, &f->trial);
-        fit_grey(f, &f->trial);
-    }
-    const float loss = score(f, &f->trial);
-    if (!(loss < f->loss - 1e-5f)) return 0;
-    f->loss = loss;
-    f->best = f->trial;
-    return 1;
-}
+enum { COLOR_PARTS = 4, GREY_PARTS = 6, TEST_PARTS = 2, GREY = 1 + COLOR_PARTS, TEST = GREY + GREY_PARTS, DONE = TEST + TEST_PARTS };
 
-/* black and white: only how much of red, green and blue */
-static int step_mono(GradeFit *f) {
+/* f->trial has a matrix: complete it and see how good it is, a part for each call. 1: that was the last */
+static void try_it(GradeFit *f) { f->part = f->start.flags & COLOR_LUT_GRADE_MONO ? TEST : 1u; }
+static int next_part(GradeFit *f) {
+    const uint32_t at = f->part++;
+    if (at < GREY) {
+        if (at == 1u) for (uint32_t i = 0; i < 3u * 65u; ++i) f->trial.curve[i / 65u][i % 65u] = f->start.curve[i / 65u][i % 65u];
+        collect_chroma(f, &f->trial, (at - 1u) * (FIT_COLORS / COLOR_PARTS), at * (FIT_COLORS / COLOR_PARTS));
+        if (at + 1u == GREY) fit_chroma(f, &f->trial);
+    }
+    else if (at < TEST) fit_grey(f, &f->trial);
+    else score(f, &f->trial, (at - TEST) * (FIT_TESTS / TEST_PARTS), (at - TEST + 1u) * (FIT_TESTS / TEST_PARTS));
+    return at + 1u == DONE;
+}
+_Static_assert(FIT_COLORS % COLOR_PARTS == 0 && FIT_TESTS % TEST_PARTS == 0, "all of them");
+
+/* black and white: only how much of red, green and blue. One way, and the other if that is no better */
+static int next_mono(GradeFit *f) {
     static const uint8_t pair[3][2] = {{0, 1}, {1, 2}, {0, 2}};
-    if (!f->at++) { f->trial = f->best; (void)attempt(f); return 0; }
-    const uint32_t round = (f->at - 2u) / 3u, which = (f->at - 2u) % 3u, a = pair[which][0], b = pair[which][1];
-    if (round == 12u) return 1;                         /* 128, 128, 64, 64 .. 4, 4 */
-    const int32_t by = 128 >> round / 2u;
-    if (!which) {                                       /* a size once more only if it was of use */
-        if ((round & 1u) && !f->moved) { f->at += 2u; return 0; }
-        f->moved = 0u;
-    }
-    for (int32_t way = by; way >= -by; way -= 2 * by) {
-        const int32_t x = f->best.matrix[a] + way, y = f->best.matrix[b] - way;
-        if (x < 0 || y < 0) continue;
+    if (!f->at) {
+        f->at = 1u;
+        f->way = 2u;
         f->trial = f->best;
-        for (uint32_t r = 0; r < 9u; r += 3u) { f->trial.matrix[r + a] = (int16_t)x; f->trial.matrix[r + b] = (int16_t)y; }
-        if (attempt(f)) { f->moved = 1u; break; }
+        try_it(f);
+        return 0;
     }
+    if (f->way == 2u) {
+        const uint32_t n = ++f->at - 2u;
+        if (n == 36u) return 1;                         /* 128, 128, 64, 64 .. 4, 4 */
+        if (n % 3u == 0u) {                             /* a size once more only if it was of use */
+            if ((n / 3u & 1u) && !f->moved) { f->at += 2u; return 0; }
+            f->moved = 0u;
+        }
+        f->way = 0u;
+    }
+    const uint32_t n = f->at - 2u, a = pair[n % 3u][0], b = pair[n % 3u][1];
+    const int32_t by = 128 >> n / 6u, way = f->way++ ? -by : by;
+    const int32_t x = f->best.matrix[a] + way, y = f->best.matrix[b] - way;
+    if (x < 0 || y < 0) return 0;
+    f->trial = f->best;
+    for (uint32_t r = 0; r < 9u; r += 3u) { f->trial.matrix[r + a] = (int16_t)x; f->trial.matrix[r + b] = (int16_t)y; }
+    try_it(f);
     return 0;
 }
 
-int grade_fit_step(GradeFit *f) {
+static int next_color(GradeFit *f) {
     static const uint8_t off[6] = {1, 2, 3, 5, 6, 7};
     static const int16_t by[3] = {32, 12, 4};
-    if (f->start.flags & COLOR_LUT_GRADE_MONO) return step_mono(f);
     const uint32_t at = f->at++;
     if (at < 3u) {                                      /* all of the first matrix, none, half */
         f->trial = f->start;
@@ -367,7 +392,7 @@ int grade_fit_step(GradeFit *f) {
             for (uint32_t k = 0; k < 3u && at; ++k) m[k] = (int16_t)(at == 1u ? 0 : nearest((float)m[k] * 0.5f));
             m[r] = (int16_t)(m[r] + 1024 - (m[0] + m[1] + m[2]));
         }
-        (void)attempt(f);
+        try_it(f);
         return 0;
     }
     if (at == 3u + 3u * 6u * 2u) return 1;
@@ -378,6 +403,20 @@ int grade_fit_step(GradeFit *f) {
     f->trial = f->best;
     f->trial.matrix[i] = (int16_t)x;
     f->trial.matrix[d] = (int16_t)y;
-    if (attempt(f) && !((at - 3u) % 2u)) ++f->at;       /* the other direction is worse */
+    try_it(f);
+    return 0;
+}
+
+int grade_fit_step(GradeFit *f) {
+    if (f->prepared < PREPARED) { prepare_part(f); return 0; }
+    const int mono = (f->start.flags & COLOR_LUT_GRADE_MONO) != 0;
+    if (!f->part) return mono ? next_mono(f) : next_color(f);
+    if (!next_part(f)) return 0;
+    f->part = 0u;
+    if (!(f->sum < f->loss - 1e-5f)) return 0;
+    f->loss = f->sum;
+    f->best = f->trial;
+    if (mono) { f->moved = 1u; f->way = 2u; }
+    else if (f->at > 3u && !(f->at & 1u)) ++f->at;      /* the other direction is worse */
     return 0;
 }

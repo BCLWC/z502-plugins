@@ -30,7 +30,7 @@ static double fit(LutRecipe q) {
     assert(lut_bake_begin(&bake, &q) == LUT_OK);
     int steps = 0;
     grade_fit_begin(&fit_, &bake);
-    do assert(++steps < 60); while (!grade_fit_step(&fit_));
+    do assert(++steps < 800); while (!grade_fit_step(&fit_));
     acceptable(&fit_.best);
     double sum = 0;
     for (int i = 0; i < 729; ++i) {

@@ -244,9 +244,9 @@ status:
 
 static unsigned steps;
 static int step(void) {
-    const uint32_t sequence = Q.sequence, fitted = s.fitting ? s.fit.at : 0u;
+    const uint32_t sequence = Q.sequence, fitted = s.fitting ? s.fit.at : 0u, part_ = s.fitting ? s.fit.part : 0u;
     const int rc = fenestra_module_entry(&api.base);
-    assert(!s.fitting || s.fit.at <= fitted + 3u);      /* one step for each call, for the 100 ms */
+    assert(!s.fitting || (s.fit.at <= fitted + 3u && (s.fit.part <= part_ + 1u || !part_)));      /* one step for each call, for the 100 ms */
     if (rc) return rc;
     assert(Q.sequence == sequence + 1 && Q.generation == api.generation);
     if (Q.operation != FX_S_PLATFORM) return -1;
@@ -354,7 +354,7 @@ static void fast_mode(void) {
     const unsigned from = steps;
     pick(DARK);
     check_grade(DARK);
-    assert(view.on && commits == 2 && steps - from < 80);
+    assert(view.on && commits == 2 && steps - from < 800);
 
     /* to the exact mode and back, with the recipe in use. Live view is off there by itself, unless somebody wants it */
     pick(MODE_);
