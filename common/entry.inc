@@ -139,12 +139,15 @@ static FxResult submit(const FxServiceModule *api) {
 }
 
 static void rollback(void) {
+    const int off = state.phase == APPLY && !state.want;
     state.want = 0;
     state.failed = 1;
     state.phase = state.service ? CLOSE : UPDATE;
+    /* An explicit Off is what the user chose, and closing the binding makes the
+     * Port restore the stock state: save it even if the service refused the call. */
+    if (off) return;
     /* A refused selection is not a saved choice. Keep the last confirmed
-     * record so a transient failure does not erase it. An explicit Off takes
-     * the CLOSE path (or a successful APPLY with value zero), never here. */
+     * record so a transient failure does not erase it. */
     state.cfg_dirty = 0u;
     state.cfg_tries = 0u;
 }
@@ -239,7 +242,11 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     }
     if (reply->result != FX_OK) {
         if (state.phase != OPEN && state.phase != APPLY) return 0;
+        /* The master switch ended the service, so it is Off already. */
+        const int ended = state.phase == APPLY && !state.want &&
+                          (reply->result == FX_STALE || reply->result == FX_INTERRUPTED);
         rollback();
+        if (ended) state.failed = 0u;
         return 1;
     }
     switch (state.phase) {

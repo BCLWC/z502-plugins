@@ -23,6 +23,9 @@ CASES = ("cycle", "busy", "unavailable", "bad_data", "invalid_event", "stale",
 PERSIST_CASES = ("persist", "restore", "no_cfg", "corrupt", "short_cfg", "foreign_cfg",
                  "bad_value", "read_close_error", "write_open", "write_short", "write_io",
                  "write_close")
+# Plugins without a refresh interval send Off to the service instead of only closing it.
+OFF_CASES = ("off_stale", "off_interrupted", "off_refused")
+OFF_PLUGINS = ("grid", "highlight", "language", "orientation")
 
 
 def _clean_host_env():
@@ -215,6 +218,7 @@ WAV_CASES = ("cycle", "folder_scan", "empty_and_rescan", "paginated_many", "form
              "rates", "truncated", "bad_wav", "busy", "unavailable", "publish_refused",
              "query_mismatch", "query_refused", "preview_refused", "invalid_event", "stale",
              "stopping", "bad_api", "retry_limit", "close_error", "volume", "silent_sound",
+             "lost_off", "lost_choice", "lost_volume", "lost_silent", "lost_twice", "lost_master_off",
              "cfg_persist", "restore_by_name_hash", "restore_legacy_slot", "restore_with_silent",
              "restore_silent_only", "restore_failure_keeps", "cfg_no_bind", "cfg_corrupt",
              "cfg_short", "cfg_bad_value", "cfg_failure_not_saved", "cfg_read_close_error",
@@ -231,6 +235,8 @@ for directory in directories:
             cases = WAV_CASES if directory.name == "shutter" else ()
         else:
             cases = CASES + PERSIST_CASES + extra
+            if directory.name in OFF_PLUGINS:
+                cases += OFF_CASES
         for case in cases:
             setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
     if (directory / "tests").is_dir():
@@ -239,7 +245,7 @@ for directory in directories:
 
 PRECAPTURE_CASES = (
     "cycle", "readback_wins", "set_refused", "off_failed", "busy", "busy_recover",
-    "no_service", "open_busy", "unavailable", "bad_status_shapes", "stale_status", "modes",
+    "no_service", "open_busy", "unavailable", "bad_status_shapes", "stale_status", "stale_set", "master_switch", "modes",
     "stop_bound", "stop_during_set", "bad_api", "stale_generation", "invalid_event", "bad_choice",
     "cfg_persist", "cfg_restore",
 )

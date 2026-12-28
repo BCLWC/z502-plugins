@@ -11,12 +11,15 @@
 
 #define AFM_MAX_PER_SLOT 10u /* 1 Stock + 10 models + 1 Refresh = 12 == FX_Z63_MENU2_LIST_CHUNK */
 _Static_assert(1u + AFM_MAX_PER_SLOT + 1u == FX_Z63_MENU2_LIST_CHUNK, "fits single list chunk");
+/* How often an idle plugin reads the service again: the camera may reload the stock models by itself,
+ * and the Fenestra master switch ends the binding. */
+#define AFM_REFRESH_MS 2000u
 
 enum Phase {
     PH_OPEN_MENU, PH_REG_ROW,
     PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE,
-    PH_OPEN_SVC, PH_SCAN, PH_LIST_SLOT, PH_LIST_SLOT2, PH_UPDATE_LIST,
+    PH_OPEN_SVC, PH_CLOSE_SVC, PH_SCAN, PH_LIST_SLOT, PH_LIST_SLOT2, PH_UPDATE_LIST,
     PH_APPLY, PH_STATUS, PH_POLL
 };
 
@@ -56,6 +59,8 @@ static struct {
     char saved_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
     uint32_t boot_restore_mask, cfg_dirty, cfg_tries;
     uint32_t list_dirty_mask, poll_status_needed;
+    uint32_t scanned, apply_again;
+    uint64_t now, refresh_due, restore_due;
 } st;
 
 static int str_eq(const char *a, const char *b) {
@@ -143,7 +148,7 @@ static int pick_next_dirty_list(void) {
 }
 
 static int pick_next_boot_restore(void) {
-    if (st.apply_active || !st.svc) return 0;
+    if (st.apply_active || !st.svc || st.now < st.restore_due) return 0;
     for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) {
         if (!((st.boot_restore_mask >> s) & 1u)) continue;
         st.boot_restore_mask &= ~(1u << s);
@@ -163,8 +168,28 @@ static void advance_idle(void) {
     if (pick_next_dirty_list()) { st.phase = PH_UPDATE_LIST; return; }
     if (st.poll_status_needed && st.svc) { st.phase = PH_STATUS; return; }
     if (st.cfg_dirty && st.cfg) { st.phase = PH_CFG_WR_OPEN; return; }
+    if (st.svc && !st.scanned && !st.apply_active) { st.phase = PH_SCAN; return; }
     if (pick_next_boot_restore()) return;
+    if (st.now >= st.refresh_due) { st.phase = st.svc ? PH_STATUS : PH_OPEN_SVC; return; }
     st.phase = PH_POLL;
+}
+
+/* The master switch was turned off (FX_INTERRUPTED), or off and on again (FX_STALE). The Port has put the
+ * stock models back, and Core returns the same dead handle until it is closed. */
+static int service_lost(const FxServiceReply *r) {
+    if (r->result != FX_STALE && r->result != FX_INTERRUPTED) return 0;
+    if (st.phase == PH_APPLY && st.apply_from_boot) {
+        st.boot_restore_mask |= 1u << st.apply_slot;
+        st.apply_active = 0u;
+    } else if (st.phase != PH_APPLY || st.apply_again) {
+        st.apply_active = 0u;
+    }
+    st.apply_again = st.apply_active; /* a menu choice is sent once more on the new handle */
+    st.poll_status_needed = 0u;
+    st.status_valid = 0u;
+    st.list_dirty_mask = (1u << AF_MODELS_SLOTS) - 1u;
+    st.phase = PH_CLOSE_SVC;
+    return 1;
 }
 
 static FxResult submit_cfg(const FxServiceModule *api) {
@@ -222,6 +247,8 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case PH_OPEN_SVC:
         return fx_sdk_open(&st.client, api, AF_MODELS_NAME, AF_MODELS_VERSION);
+    case PH_CLOSE_SVC:
+        return fx_sdk_platform(&st.client, api, FX_BIND_CLOSE, st.svc, 0u, 0u, 0, 0u);
     case PH_SCAN:
         return svc_call(api, AF_MODELS_SCAN, 0, 0u);
     case PH_LIST_SLOT:
@@ -283,11 +310,17 @@ static void consume_cfg(const FxServiceReply *r) {
 }
 
 static void consume_status(const FxServiceReply *r) {
+    st.refresh_due = st.now + AFM_REFRESH_MS;
     if (r->result == FX_OK && r->bytes == sizeof(AfModelsStatus)) {
+        const AfModelsStatus old = st.status;
+        const uint32_t had_status = st.status_valid;
         __builtin_memcpy(&st.status, r->data, sizeof(st.status));
         st.status_valid = 1u;
         uint32_t still_busy = 0u;
         for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) {
+            if (!had_status || old.state[s] != st.status.state[s] ||
+                !str_eq(old.effective_name[s], st.status.effective_name[s]))
+                st.list_dirty_mask |= 1u << s;
             if (st.status.state[s] == AF_MODELS_REQUESTED || st.status.state[s] == AF_MODELS_RESTORE_PENDING)
                 still_busy = 1u;
         }
@@ -329,6 +362,7 @@ static void consume_list_page(const FxServiceReply *r, int second_page) {
     }
     st.list_dirty_mask |= 1u << st.list_slot;
     if (++st.list_slot < AF_MODELS_SLOTS) { st.phase = PH_LIST_SLOT; return; }
+    st.scanned = 1u;
     st.phase = PH_STATUS;
 }
 
@@ -336,6 +370,7 @@ static int consume(const FxServiceReply *r) {
     if (st.phase >= PH_CFG_BIND && st.phase <= PH_CFG_WR_CLOSE) { consume_cfg(r); return 1; }
     if (r->result == FX_BUSY && st.retries++ < 3u) return 1;
     st.retries = 0u;
+    if (st.phase >= PH_SCAN && st.phase <= PH_STATUS && st.phase != PH_UPDATE_LIST && service_lost(r)) return 1;
     switch (st.phase) {
     case PH_OPEN_MENU:
         if (r->result != FX_OK || !r->value[0]) return 0;
@@ -352,7 +387,19 @@ static int consume(const FxServiceReply *r) {
         return 1;
     case PH_OPEN_SVC:
         st.svc = (r->result == FX_OK && r->value[0]) ? r->value[0] : 0u;
-        if (st.svc) st.phase = PH_SCAN;
+        st.refresh_due = st.now + AFM_REFRESH_MS;
+        if (st.svc) {
+            st.phase = st.apply_active ? PH_APPLY : st.scanned ? PH_STATUS : PH_SCAN;
+        } else {
+            if (st.apply_active) st.list_dirty_mask |= 1u << st.apply_slot; /* take the mark off the refused choice */
+            st.apply_active = st.apply_again = 0u;
+            advance_idle();
+        }
+        return 1;
+    case PH_CLOSE_SVC:
+        st.svc = 0u;
+        st.refresh_due = st.now + AFM_REFRESH_MS;
+        if (st.apply_active) st.phase = PH_OPEN_SVC;
         else advance_idle();
         return 1;
     case PH_SCAN:
@@ -370,6 +417,12 @@ static int consume(const FxServiceReply *r) {
         advance_idle();
         return 1;
     case PH_APPLY:
+        st.apply_again = 0u;
+        if (st.apply_from_boot && (r->result == FX_STATE || r->result == FX_BUSY)) {
+            /* The subject detection is not up yet: keep the saved choice and try again later. */
+            st.boot_restore_mask |= 1u << st.apply_slot;
+            st.restore_due = st.now + AFM_REFRESH_MS;
+        }
         if (r->bytes == sizeof(AfModelsStatus)) {
             __builtin_memcpy(&st.status, r->data, sizeof(st.status));
             st.status_valid = 1u;
@@ -396,17 +449,20 @@ static int consume(const FxServiceReply *r) {
         if (ev.handle != st.handles[s] || ev.event != 1u || ev.reserved) { advance_idle(); return 1; }
         const uint32_t n = st.slot_count[s];
         if (ev.value == 1u + n) {
+            st.scanned = 0u;
             st.phase = st.svc ? PH_SCAN : PH_OPEN_SVC;
             return 1;
         }
-        if (ev.value <= n && st.svc) {
+        if (ev.value <= n) {
+            st.boot_restore_mask &= ~(1u << s);
+            st.apply_again = 0u;
             st.apply_slot = s;
             st.apply_force = (ev.value > 0u) ? 1u : 0u;
             st.apply_from_boot = 0u;
             if (ev.value == 0u) st.apply_name[0] = '\0';
             else afm_cfg_copy(st.apply_name, st.slot_files[s][ev.value - 1u]);
             st.apply_active = 1u;
-            st.phase = PH_APPLY;
+            st.phase = st.svc ? PH_APPLY : PH_OPEN_SVC;
             return 1;
         }
         advance_idle();
@@ -442,6 +498,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
     if (!st.owner) { st.owner = api->owner; st.generation = api->generation; }
     if (st.owner != api->owner || st.generation != api->generation) return 3;
     if (api->event == FX_EVENT_STOP || st.stopping) return stop(api) == FX_OK ? 0 : 4;
+    st.now = api->time_ms;
     if (st.client.pending) {
         FxServiceReply reply;
         FxResult rc = fx_sdk_take(&st.client, api, &reply);

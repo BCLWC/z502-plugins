@@ -370,6 +370,32 @@ int main(int argc, char **argv) {
         poll();
         return 0;
     }
+    if (!strncmp(test, "off_", 4) && strcmp(test, "off_idle")) {
+        /* Off is saved even if the service does not answer it: after the master switch went
+         * off and on the binding is dead, and the next start must not turn the row on again. */
+        choose(1);
+        expect(FX_BIND_OPEN, 1, 0);
+        response(FX_OK, SERVICE_TOKEN, 0, 0);
+        step();
+        const char *label = service(1);
+        step();
+        update(1, label);
+        idle_step();
+        uint32_t v[3] = {0, 0, 0};
+        assert(z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, v) && v[0] == 1u);
+        choose(0);
+        (void)service(0);
+        const int refused = !strcmp(test, "off_refused");
+        response(refused ? FX_STATE : !strcmp(test, "off_stale") ? FX_STALE : FX_INTERRUPTED, 0, 0, 0);
+        step();
+        expect(FX_BIND_CLOSE, SERVICE_TOKEN, 0);
+        response(FX_OK, 0, 0, 0);
+        step();
+        update(0, refused ? "Off (retry)" : "Off");
+        idle_step();
+        assert(cfg_writes == 2u && z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, v) && !v[0]);
+        return 0;
+    }
     if (!strncmp(test, "write_", 6)) {
         choose(1);
         expect(FX_BIND_OPEN, 1, 0);

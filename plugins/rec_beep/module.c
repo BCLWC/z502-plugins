@@ -388,9 +388,12 @@ static FxResult submit(const FxServiceModule *api) {
         z502_cfg_zero(&req, sizeof(req));
         req.handle = st.wav_file;
         req.bytes = wav_want(&st.wav);
-        if (!req.bytes) req.bytes = 1u;
-        return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
+        if (req.bytes) return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
+        /* Less than one frame of the data chunk is left: what follows is not sound. */
+        wav_finish(&st.wav);
+        st.phase = PH_WAV_CLOSE;
     }
+    /* fall through */
     case PH_WAV_CLOSE: {
         FxFileRequest req;
         z502_cfg_zero(&req, sizeof(req));
