@@ -48,6 +48,20 @@
       "source_dir": "plugins/grid"
     },
     {
+      "name": "h265_rate",
+      "id": "h265rate",
+      "feature": "z502.h265_rate",
+      "version": "0.2.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.video.quality",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/h265_rate"
+    },
+    {
       "name": "highlight",
       "id": "hilight",
       "feature": "z502.highlight",
@@ -119,6 +133,20 @@
       ],
       "default_state": "disabled",
       "source_dir": "plugins/orientation"
+    },
+    {
+      "name": "precapture",
+      "id": "precap",
+      "feature": "z502.precapture",
+      "version": "0.2.0",
+      "menu": "precapture",
+      "required_services": [
+        "z63.menu",
+        "camera.photo.raw_precapture",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/precapture"
     },
     {
       "name": "rec_beep",

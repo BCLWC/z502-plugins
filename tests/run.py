@@ -193,7 +193,7 @@ class PluginTests(unittest.TestCase):
         clean_env = _clean_host_env()
         for directory in directories:
             descriptor = json.loads((directory / "plugin.json").read_bytes())
-            if descriptor.get("menu") == "custom":
+            if descriptor.get("menu") in ("custom", "precapture"):
                 continue
             harness = "tests/wav_exchange.c" if descriptor.get("menu") == "wav" else "tests/exchange.c"
             exe = Path(temp.name) / directory.name
@@ -221,7 +221,7 @@ WAV_CASES = ("cycle", "busy", "bad_wav", "bad_data", "rates", "truncated", "over
              "cfg_write_open", "cfg_write_short", "cfg_write_io", "cfg_write_close")
 for directory in directories:
     descriptor = json.loads((directory / "plugin.json").read_bytes())
-    if descriptor.get("menu") != "custom":
+    if descriptor.get("menu") not in ("custom", "precapture"):
         extra = ("bad_choice", "off_idle", "wrong_direction", "taken", "reserved",
                  "bad_posture", "set_error") if directory.name == "orientation" else ()
         if directory.name == "highlight":
@@ -235,6 +235,40 @@ for directory in directories:
             setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
     if (directory / "tests").is_dir():
         setattr(PluginLocalTests, f"test_{directory.name}_local_tests", make_local_test(directory))
+
+
+PRECAPTURE_CASES = (
+    "cycle", "readback_wins", "set_refused", "off_failed", "busy", "busy_recover",
+    "no_service", "open_busy", "unavailable", "bad_status_shapes", "stale_status", "modes",
+    "stop_bound", "stop_during_set", "bad_api", "stale_generation", "invalid_event", "bad_choice",
+    "cfg_persist", "cfg_restore",
+)
+
+
+@unittest.skipUnless(SDK_AVAILABLE, "standalone Fenestra SDK required (set FENESTRA_SDK)")
+class PrecaptureExchangeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build.check_sdk(SDK)
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.binary = Path(temp.name) / "precapture"
+        descriptor = json.loads((ROOT / "plugins/precapture/plugin.json").read_bytes())
+        subprocess.run([build.resolve_host_cc(), "-std=c11", "-O2", "-Wall",
+                        "-Wextra", "-Werror", "-Wconversion", "-Wshadow",
+                        "-I", str(SDK / "include"), str(ROOT / "tests/precapture_exchange.c"),
+                        str(build.entry_source(descriptor)), str(ROOT / "plugins/precapture/module.c"),
+                        "-o", str(cls.binary)], env=_clean_host_env(), check=True)
+
+
+def make_precapture_test(case):
+    def run_case(self):
+        subprocess.run([str(self.binary), case], check=True, timeout=10)
+    return run_case
+
+
+for case in PRECAPTURE_CASES:
+    setattr(PrecaptureExchangeTests, f"test_precapture_{case}", make_precapture_test(case))
 
 if __name__ == "__main__":
     unittest.main()
