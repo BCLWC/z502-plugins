@@ -37,7 +37,7 @@
       "name": "color_lut",
       "id": "colorlut",
       "feature": "z502.color_lut",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "menu": "custom",
       "required_services": [
         "z63.menu",

@@ -73,9 +73,26 @@ static uint32_t imenu_no = FX_ARGUMENT;     /* the answer to the open; FX_OK: it
 /* ---- menu ---- */
 static char shown[FX_Z63_MENU2_LIST_MAX][64];
 static uint32_t shown_rows, selected;
-static uint32_t events[8], event_count;
-static int waiting;     /* the module asked for an event and there was none */
-static void press(uint32_t row) { events[event_count++] = selected = row; waiting = 0; }    /* the menu moves its mark */
+static struct { uint32_t row, value; } events[8];
+static uint32_t event_count, registered;
+static FxZ63Menu2Row rows_[ROWS];           /* as the Port keeps them */
+static int waiting;     /* the module asked for all events and there was none */
+/* The tests count on: after the filters come Mode, Live view, Reload, the two about photos, and Log. */
+static uint32_t which(uint32_t row) {
+    static const uint8_t after[] = {MODE, LIVE_VIEW, LOAD, PHOTOS, LAST, LOG_ROW};
+    if (row && !s.recipes.count) return LOAD;
+    return row > s.recipes.count && row <= s.recipes.count + sizeof(after) ? after[row - s.recipes.count - 1] : FILTER;
+}
+static void press(uint32_t row) {
+    const uint32_t at = which(row);
+    waiting = 0;
+    if (at == PHOTOS || at == LAST) return;
+    if (at == FILTER) selected = row;       /* the menu moves its mark, and turns its switches */
+    if (rows_[at].option_count > 1) row = rows_[at].value = !rows_[at].value;
+    else if (at == LOAD) row = 0;
+    events[event_count].row = at;
+    events[event_count++].value = row;
+}
 
 static uint32_t fail_op, fail_result, fail_times;   /* the request to refuse, 0: none */
 static int refused(uint32_t op) {
@@ -84,7 +101,7 @@ static int refused(uint32_t op) {
     return 1;
 }
 enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE,
-       OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
+       OP_SHOW, OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
 
 static void photo(void) {
     last_photo = api.time_ms;
@@ -233,8 +250,25 @@ static uint32_t answer(FxServiceReply *a) {
         case FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_REGISTER: {
             FxZ63Menu2Row row;
             memcpy(&row, Q.data, sizeof(row));
-            assert(Q.bytes == sizeof(row) && row.size == sizeof(row) && row.control == FX_Z63_MENU2_CONTROL_LIST && row.visible);
-            a->value[0] = ROW;
+            assert(Q.bytes == sizeof(row) && row.size == sizeof(row) && row.visible && row.enabled && registered < ROWS && row.title_zh[0]);
+            assert(row.place == (registered ? FX_Z63_MENU_PLACE_OWN_PAGE : FX_Z63_MENU_PLACE_CAT_PHOTO));
+            assert((row.control == FX_Z63_MENU2_CONTROL_SUBPAGE) == !registered && (row.control == FX_Z63_MENU2_CONTROL_LIST) == (registered == FILTER));
+            for (uint32_t i = 0; i < registered; ++i) assert(strcmp(rows_[i].id, row.id) && rows_[i].order != row.order + (i ? 0 : 1000));
+            rows_[registered++] = row;
+            a->value[0] = ROW + registered - 1;
+            return FX_OK;
+        }
+        case FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_UPDATE: {
+            FxZ63Menu2Update u;
+            assert(Q.bytes == sizeof(u) && registered == ROWS);
+            memcpy(&u, Q.data, sizeof(u));
+            if (refused(OP_SHOW)) return fail_result;
+            assert(u.handle > ROW && u.handle < ROW + ROWS && u.visible == 1 && u.enabled == 1 && !u.reserved);
+            FxZ63Menu2Row *const row = &rows_[u.handle - ROW];
+            assert(row->option_count && u.value < row->option_count);
+            for (uint32_t i = 0; i < FX_Z63_MENU2_OPTIONS; ++i) assert(!u.options[i][FX_Z63_MENU2_OPTION_UTF16 - 1]);
+            row->value = u.value;
+            memcpy(row->options, u.options, sizeof(u.options));
             return FX_OK;
         }
         case FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_LIST_SET: {
@@ -242,7 +276,7 @@ static uint32_t answer(FxServiceReply *a) {
             assert(Q.bytes == sizeof(c));
             memcpy(&c, Q.data, sizeof(c));
             if (refused(OP_LIST)) return fail_result;
-            assert(c.handle == ROW && !c.reserved && c.total <= 65 && c.count <= 12 && c.offset + c.count <= c.total);
+            assert(c.handle == ROW + FILTER && !c.reserved && c.total <= 65 && c.count <= 12 && c.offset + c.count <= c.total);
             for (uint32_t i = 0; i < c.count; ++i) {
                 char *o = shown[c.offset + i];
                 assert(!c.labels[i][23]);
@@ -254,9 +288,14 @@ static uint32_t answer(FxServiceReply *a) {
         }
         default: {
             assert(Q.arg[2] == (FX_Z63_MENU2_VERSION << 8 | FX_Z63_MENU2_EVENT) && Q.bytes == 8);
-            if (!event_count) { waiting = 1; return FX_EMPTY; }
-            const FxZ63Menu2Event e = {ROW, 1, events[0], 0};
-            memmove(events, events + 1, sizeof(events) - sizeof(events[0]));
+            FxZ63MenuHandle h;
+            memcpy(&h, Q.data, sizeof(h));
+            const uint32_t at = h.handle - ROW;
+            uint32_t i = 0;
+            while (i < event_count && events[i].row != at) ++i;
+            if (i == event_count) { waiting = !event_count && at == LOG_ROW; return FX_EMPTY; }
+            const FxZ63Menu2Event e = {h.handle, 1, events[i].value, 0};
+            memmove(events + i, events + i + 1, sizeof(events) - (i + 1) * sizeof(events[0]));
             --event_count;
             memcpy(a->data, &e, sizeof(e));
             a->bytes = sizeof(e);
@@ -434,12 +473,12 @@ static void start(void) {
     book = 0;
     book_size = card_bound = book_open = writes = books = recording = last_taken = log_asks = restores = no_log = switched = 0;
     last_photo = 0;
-    lut_bound = menu_bound = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
+    lut_bound = menu_bound = registered = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
     waiting = 0;
     api = (FxServiceModule){.base = {.bytes = sizeof(api), .abi = FX_ABI}, .service_abi = FX_SERVICE_ABI,
                             .owner = 3, .generation = 4, .exchange = &ex, .event = FX_EVENT_TICK, .capabilities = FX_SDK_SIMD};
-    assert(!run() && menu_bound && shown_rows == 2 && !strcmp(shown[0], "* Off") && !strcmp(shown[1], "  Load list"));
+    assert(!run() && menu_bound && registered == ROWS && shown_rows == 1 && !strcmp(shown[0], "* Off"));
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
     s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
     s.fast = s.live = 0;        /* the exact mode, but for fast_mode() */
@@ -447,9 +486,31 @@ static void start(void) {
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
 static void steps_of(unsigned n) { while (n--) assert(!step()); }
 static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); waiting = 0; assert(!run()); }
-static void expect(uint32_t row, const char *text) {
-    if (strcmp(shown[row], text)) { printf("row %u: \"%s\", expected \"%s\"\n", row, shown[row], text); assert(0); }
+/* a row beside the filters, as the Port writes it: title and value */
+static const char *row_text(uint32_t at) {
+    static char text[80];
+    const FxZ63Menu2Row *const r = &rows_[at];
+    char *o = text;
+    for (const uint16_t *p = r->title_en; *p; ++p) *o++ = (char)*p;
+    if (r->option_count) { *o++ = ':'; *o++ = ' '; for (const uint16_t *p = r->options[r->value]; *p; ++p) *o++ = (char)*p; }
+    *o = 0;
+    return text;
 }
+static void expect_at(int from, uint32_t row, const char *text) {
+    const uint32_t at = which(row);
+    const char *is = at == FILTER ? shown[row] : row_text(at);
+    if (at != FILTER) text += 2;
+    if (strcmp(is, text)) { printf("line %d, row %u: \"%s\", expected \"%s\"\n", from, row, is, text); assert(0); }
+}
+#define expect(row, text) expect_at(__LINE__, row, text)
+static void state(const char *filter, const char *text) {
+    char want[80];
+    snprintf(want, sizeof(want), "Filter: %s", filter);
+    if (strcmp(row_text(FILTER), want)) { printf("\"%s\", expected \"%s\"\n", row_text(FILTER), want); assert(0); }
+    snprintf(want, sizeof(want), "Status: %s", text);
+    if (strcmp(row_text(STATE), want)) { printf("\"%s\", expected \"%s\"\n", row_text(STATE), want); assert(0); }
+}
+static void look_again(void) { rest(1100); }
 static void fail(uint32_t op, uint32_t result, uint32_t times) { fail_op = op; fail_result = result; fail_times = times; }
 
 static void check_table(const LutRaw *base, const LutRaw *style, int shadow) {
@@ -494,20 +555,22 @@ static void fast_mode(void) {
     s.fast = 1;
     put_file("RECIPES.TXT", list);
     pick(1);
+    state("Off", "ready");
     pick(ONE_);
+    state("One", "in use");
     check_grade(ONE_);
     expect(ONE_, "* One");
     expect(LIVE_, "  Live view: on");
     assert(view.on && commits == 1);
-    expect(COUNTS + 1, "  No photo yet");
+    expect(COUNTS + 1, "  Last photo: none yet");
     cam.applied = 3;
     cam.cache_bytes = 0;                        /* means nothing here */
-    pick(COUNTS);
-    expect(COUNTS, "  Done 3, skipped 0");
+    look_again();
+    expect(COUNTS, "  Done / skipped: 3 / 0");
     expect(COUNTS + 1, "  Last photo: done");
     cam.skip = COLOR_LUT_SKIP_FORMAT;
-    pick(COUNTS);
-    expect(COUNTS + 1, "  HEIF: no LUT");
+    look_again();
+    expect(COUNTS + 1, "  Last photo: HEIF: no LUT");
     cam.skip = 0;
     cam.cache_bytes = 1u << 20;
     rest(3000);
@@ -574,6 +637,26 @@ static void fast_mode(void) {
         expect(other ? DARK : 0u, other ? "* Dark" : "* Off");
     }
 
+    /* no memory for the exact mode: back to the fast one, with the filter still in use */
+    pick(DARK);
+    fail(OP_BEGIN, FX_BUDGET, TRIES);
+    pick(MODE_);
+    expect(MODE_, "  Mode: fast");
+    expect(LIVE_, "  Live view: on");
+    state("Dark", "no memory");
+    check_grade(DARK);
+    assert(view.on && fail_times == TRIES - 1);
+    fail(0, 0, 0);
+    pick(MODE_);
+    expect(MODE_, "  Mode: exact");
+    state("Dark", "in use");
+    /* there and back again before anybody looks: nothing happens */
+    const uint32_t still = commits;
+    press(MODE_); press(MODE_);
+    assert(!run() && commits == still);
+    expect(MODE_, "  Mode: exact");
+    pick(MODE_);
+
     /* a Port without grades: exact, and it says so. Tried again with a new list */
     static const uint32_t no[] = {FX_CAPABILITY, FX_STATE, FX_ARGUMENT};
     for (unsigned i = 0; i < 3; ++i) {
@@ -631,7 +714,7 @@ static void third_row(void) {
     /* the user goes there: the list is loaded, nothing is switched on */
     imenu.next.flags = FX_IMENU_ROW_ENTERED;
     rest(500);
-    assert(imenu.total == 5 && opens == 1 && !lut_bound && !imenu.active && shown_rows == 11);
+    assert(imenu.total == 5 && opens == 1 && !lut_bound && !imenu.active && shown_rows == 5);
     assert(!strcmp(imenu.name[1], "One") && !strcmp(imenu.name[2], "Dark") && !strcmp(imenu.name[3], "LUT 3") && !strcmp(imenu.name[4], "Gone"));
     imenu.next.flags = FX_IMENU_ROW_ENTERED;
     rest(500);
@@ -751,9 +834,9 @@ static void by_itself(void) {
     s.no_row = 0;
     s.begun = 0; s.started = api.time_ms;
     rest(START_MS - 200);
-    assert(!opens && shown_rows == 2);
+    assert(!opens && shown_rows == 1);
     rest(400);
-    assert(opens == 1 && shown_rows == 1 + 2 + EXTRA && !commits && !lut_bound && !files_bound);
+    assert(opens == 1 && shown_rows == 3 && !commits && !lut_bound && !files_bound);
     expect(0, "* Off");
     expect(1, "  One");
     rest(3000);
@@ -772,7 +855,7 @@ static void by_itself(void) {
     expect(0, "* Off (card error)");
     assert(opens == 1);
     rest(START_MS + 200);
-    assert(opens == 2 && shown_rows == 1 + 2 + EXTRA);
+    assert(opens == 2 && shown_rows == 3);
     expect(0, "* Off");
     start();
     s.begun = 0; s.started = api.time_ms;
@@ -782,7 +865,7 @@ static void by_itself(void) {
     assert(opens == START_TRIES);
     fail_times = 0;
     pick(1);
-    assert(shown_rows == 1 + 2 + EXTRA);
+    assert(shown_rows == 3);
 
     /* a list that is wrong stays wrong; the user was faster: not a second time */
     start();
@@ -990,9 +1073,12 @@ static void logs(void) {
     pick(ONE_);
     expect(0, "* Off (failed)");
     assert(!staged && lut_bound && recording);
-    /* twice in a hurry is once, as for the other rows */
+    /* twice in a hurry is not at all, as the menu shows it */
     press(LOG_); press(LOG_);
     assert(!run());
+    rest(300);
+    assert(s.log && recording);
+    pick(LOG_);
     rest(300);
     assert(!s.log && !recording && !lut_bound);
     pick(LOG_);
@@ -1037,19 +1123,19 @@ int main(void) {
     put_file("RECIPES.TXT", "[a]\nshadow=9\n");
     pick(1);
     expect(0, "* Off (list line 2)");
-    assert(shown_rows == 2);
+    assert(shown_rows == 1);
     put_file("RECIPES.TXT", list);
     put_cube("ONE.CUBE", 17, 0.8);
     put_cube("TWO.CUBE", 33, 0.5);
     put_file("BAD.CUBE", "LUT_3D_SIZE 2\n0 0 0\nx\n");
     pick(1);
-    assert(shown_rows == 13 && !lut_bound && !commits);
+    assert(shown_rows == 7 && !lut_bound && !commits);
     expect(MODE_, "  Mode: exact");
     expect(LIVE_, "  Live view: off");
     expect(0, "* Off");
     expect(BOTH, "  Both");
     expect(RELOAD, "  Reload list");
-    expect(COUNTS, "  Status");
+    expect(COUNTS, "  Done / skipped: -");
 
     LutParser p;
     for (int i = 0; i < 2; ++i) for (unsigned f = 0; f < files_on_card; ++f) if (!strcmp(card[f].name, i ? "LUTS\\TWO.CUBE" : "LUTS\\ONE.CUBE")) {
@@ -1061,7 +1147,7 @@ int main(void) {
     expect(0, "  Off");
     expect(ONE_, "* One");
     assert(selected == ONE_);
-    expect(COUNTS + 1, "  No photo yet");
+    expect(COUNTS + 1, "  Last photo: none yet");
     check_table(&one, 0, 0);
     /* the file that is already there is not read again, whatever its place in the recipe */
     opens = 0;
@@ -1084,7 +1170,7 @@ int main(void) {
     assert(view.on && view_asks == 17 && selected == ONE_ && commits == 5);
     pick(TONES);
     assert(view.on && view_asks == 34);
-    pick(COUNTS);
+    look_again();
     assert(view.on && view_asks == 34);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
@@ -1164,7 +1250,7 @@ int main(void) {
     pick(LIVE_);
     expect(LIVE_, "  Live view: ending");
     assert(view.on && held);
-    pick(COUNTS);
+    look_again();
     rest(8000);
     expect(LIVE_, "  Live view: off");
     assert(!view.on && !held && !fail_times);
@@ -1237,7 +1323,7 @@ int main(void) {
 
     static const struct { uint32_t op, result; const char *text; } wrong[] = {
         {OP_FILES, FX_CAPABILITY, "  Off (card error)"}, {OP_READ, FX_IO, "  Off (card error)"},
-        {OP_BEGIN, FX_BUDGET, "  Off (no memory)"}, {OP_BEGIN, FX_STATE, "  Off (not installed)"},
+        {OP_BEGIN, FX_STATE, "  Off (not installed)"},
         {OP_CHUNK, FX_INTEGRITY, "  Off (failed)"}, {OP_COMMIT, FX_INTEGRITY, "  Off (failed)"},
         {OP_CHUNK, FX_BUSY, "  Off (camera busy)"}};
     for (unsigned i = 0; i < sizeof(wrong) / sizeof(*wrong); ++i) {
@@ -1261,6 +1347,20 @@ int main(void) {
         check_table(&one, &two, 0);
         fail(0, 0, 0);
     }
+    /* No memory for a second table: the one in use goes first. Not even for one: Off, and it says why */
+    const uint32_t gone_first = restores;
+    fail(OP_BEGIN, FX_BUDGET, 1);
+    pick(ONE_);
+    state("One", "in use");
+    expect(0, "  Off");
+    check_table(&one, 0, 0);
+    assert(restores == gone_first + 1 && !fail_times);
+    fail(OP_BEGIN, FX_BUDGET, 2);
+    pick(BOTH);
+    state("Off", "no memory");
+    expect(0, "* Off (no memory)");
+    expect(BOTH, "! Both");
+    assert(!fail_times && !use_bytes && !lut_bound && s.recipes.count);
     /* busy for a while is not an error, and nothing is sent twice */
     static const uint32_t busy[] = {OP_FILES, OP_OPEN, OP_READ, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_LIST};
     for (unsigned i = 0; i < sizeof(busy) / sizeof(*busy); ++i) {
@@ -1278,22 +1378,22 @@ int main(void) {
     cam.skipped = 5;
     cam.last_size = 5568 | 3712u << 16;
     cam.last_us = 850999;
-    pick(COUNTS);
-    expect(COUNTS, "  Done 1234, skipped 5");
-    expect(COUNTS + 1, "  5568x3712 850ms");
+    look_again();
+    expect(COUNTS, "  Done / skipped: 1234 / 5");
+    expect(COUNTS + 1, "  Last photo: done, 850 ms");
     cam.skip = COLOR_LUT_SKIP_FORMAT;
     cam.last_format = 3 | 2u << 16;
-    pick(COUNTS + 1);
-    expect(COUNTS + 1, "  format 3/2");
+    look_again();
+    expect(COUNTS + 1, "  Last photo: format 3/2");
     cam.skip = COLOR_LUT_SKIP_SIZE;
     cam.applied = cam.skipped = 4000000000u;
-    pick(COUNTS);
-    expect(COUNTS + 1, "  size 5568x3712");
+    look_again();
+    expect(COUNTS + 1, "  Last photo: size 5568x3712");
     assert(lut_bound);
     pick(0);
     expect(0, "* Off");
     assert(!lut_bound && !use_bytes && !selected);
-    pick(COUNTS);
+    look_again();
     assert(!lut_bound);
 
     /* of several quick choices only the last one is done */
@@ -1306,7 +1406,7 @@ int main(void) {
 
     /* the camera let go of the table */
     fail(OP_QUERY, FX_STALE, 1);
-    pick(COUNTS);
+    look_again();
     expect(0, "* Off (switched off)");
     assert(!lut_bound);
     fail(OP_LUT, FX_STATE, 1);
@@ -1358,10 +1458,10 @@ int main(void) {
     cam.applied = 1234;
     cam.skipped = 5;
     cam.cache_bytes = 0;
-    pick(COUNTS);
-    expect(COUNTS, "  Low memory, done 1234");
+    look_again();
+    expect(COUNTS, "  Done / skipped: 1234 / 5, slow");
     pick(0);
-    expect(COUNTS, "  Done 1234, skipped 5");
+    expect(COUNTS, "  Done / skipped: 1234 / 5");
     cam.cache_bytes = 1u << 20;
 
     /* a choice while a recipe is loading: at each place of it */
@@ -1373,8 +1473,8 @@ int main(void) {
         press(BOTH);
         for (unsigned i = 0; i < at; ++i) assert(!step());
         const int before_end = commits == had;
-        static const uint32_t rows_[] = {0, ONE_, BOTH, COUNTS, RELOAD, LIVE_};
-        press(rows_[what]);
+        static const uint32_t what_[] = {0, ONE_, BOTH, COUNTS, RELOAD, LIVE_};
+        press(what_[what]);
         const unsigned from = steps;
         if (!what) {
             while (lut_bound) assert(!step());
@@ -1401,7 +1501,7 @@ int main(void) {
         press(ONE_);
         assert(!run() && commits == had && !lut_bound && !selected);
         expect(0, broken ? "* Off (list line 1)" : "* Off");
-        assert(shown_rows == (broken ? 2 : 13));
+        assert(shown_rows == (broken ? 1 : 7));
     }
     put_file("RECIPES.TXT", list);
     pick(1);
@@ -1427,7 +1527,7 @@ int main(void) {
     put_file("RECIPES.TXT", "chroma=crcb\nlive_view=on\n[New]\nbase=ONE.CUBE\n");
     put_cube("ONE.CUBE", 9, 0.4);
     pick(RELOAD);
-    assert(shown_rows == 8 && !lut_bound && !use_bytes);
+    assert(shown_rows == 2 && !lut_bound && !use_bytes);
     pick(1);
     assert(use_bytes == 9 * 9 * 9 * 6 && swap == COLOR_LUT_SWAP_CHROMA && view.on);
     expect(3, "  Live view: on");
@@ -1435,7 +1535,7 @@ int main(void) {
     for (int i = 0; i < RECIPE_MAX; ++i) snprintf(many + strlen(many), 40, "[R%d]\nshadow=1\n", i);
     put_file("RECIPES.TXT", many);
     pick(4);
-    assert(shown_rows == RECIPE_MAX + 7);
+    assert(shown_rows == RECIPE_MAX + 1);
     expect(RECIPE_MAX + 2, "  Live view: on");
     expect(RECIPE_MAX, "  R31");
     pick(RECIPE_MAX);
