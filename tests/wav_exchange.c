@@ -766,7 +766,7 @@ int main(int argc, char **argv) {
     assert(!row.option_count && row.control == FX_Z63_MENU2_CONTROL_LIST && row.place == FX_Z63_MENU_PLACE_CAT_PHOTO);
     assert(!strcmp(row.id, plugin.id) && plugin.version == WAVS_VERSION && !plugin.refresh_ms);
     static const uint16_t title_zh[] = u"自定义快门声", title_en[] = u"Shutter sound";
-    static const uint16_t help_zh[] = u"选卡上 SHUT1-8.WAV 作快门声；末项切换音量；关闭恢复原厂。";
+    static const uint16_t help_zh[] = u"选卡上 SHUT1-8.WAV 作快门声，末项调音量，关闭恢复默认";
     static const uint16_t help_en[] = u"SHUT1-8.WAV; volume entry cycles 1-5.";
     assert(u16_eq(row.title_zh, title_zh, FX_Z63_MENU2_TEXT_UTF16) &&
            u16_eq(row.title_en, title_en, FX_Z63_MENU2_TEXT_UTF16));

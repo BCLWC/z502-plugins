@@ -11,6 +11,8 @@ typedef struct {
     uint32_t version, place, refresh_ms;
     int32_t order;
     const char *cfg; /* 8.3 settings file under A:\\FENESTRA\\ */
+    uint16_t title_zh[FX_Z63_MENU2_TEXT_UTF16];
+    uint16_t help_zh[FX_Z63_MENU2_HELP_UTF16];
 } Plugin;
 
 typedef uint16_t Label[FX_Z63_MENU2_OPTION_UTF16];

@@ -28,7 +28,7 @@ static const FxZ63Menu2Row k_row = {
     .id = "z502_h265_rate", .place = FX_Z63_MENU_PLACE_CAT_VIDEO,
     .control = FX_Z63_MENU2_CONTROL_LIST, .order = 15, .visible = 1u, .enabled = 1u,
     .title_zh = u"H.265 码率", .title_en = u"H.265 bitrate",
-    .help_zh = u"双向调节 H.265 录像码率（50%-200%，封顶400M）",
+    .help_zh = u"双向调节 H.265 录像码率 (50%-200%，最高400M)",
     .help_en = u"Scale H.265 bitrate (50%-200%, max 400M)"
 };
 
@@ -54,17 +54,17 @@ static FxResult cfg_call(const FxServiceModule *api, uint32_t cmd, const void *d
 static FxResult update_list(const FxServiceModule *api) {
     typedef uint16_t Label[FX_Z63_MENU2_LIST_LABEL_UTF16 - 2u];
     static const Label labels[CHOICES] = {
-        u"关闭 / Off (100%)", u"50% (省卡 / Save)", u"75%", u"90%",
-        u"120% (高码率)", u"150% (高码率)", u"200% (封顶400M)"
+        u"关闭 (100%)", u"50% (省空间)", u"75%", u"90%",
+        u"120% (高码率)", u"150% (高码率)", u"200% (最高400M)"
     };
     static const Label busy[CHOICES] = {
-        u"Off (忙 / Busy)", u"50% (忙 / Busy)", u"75% (忙 / Busy)", u"90% (忙 / Busy)",
-        u"120% (忙 / Busy)", u"150% (忙 / Busy)", u"200% (忙 / Busy)"
+        u"关闭 (录像中)", u"50% (录像中)", u"75% (录像中)", u"90% (录像中)",
+        u"120% (录像中)", u"150% (录像中)", u"200% (录像中)"
     };
     static const Label off[] = {
-        [UNAVAILABLE] = u"Off (不可用/Unavailable)",
-        [DEFERRED] = u"Off (录完恢复/After rec)",
-        [FAILED] = u"Off (重试 / Retry)"
+        [UNAVAILABLE] = u"关闭 (不可用)",
+        [DEFERRED] = u"关闭 (录完恢复)",
+        [FAILED] = u"关闭 (重试)"
     };
     FxZ63Menu2ListChunk chunk = { .handle = state.handle, .total = CHOICES,
                                   .count = CHOICES, .selected = state.selected };

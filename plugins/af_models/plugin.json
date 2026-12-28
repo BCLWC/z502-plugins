@@ -1,0 +1,10 @@
+{
+  "id": "afmodel",
+  "feature": "z502.af_models",
+  "version": "0.2.0",
+  "service": "camera.af.models",
+  "menu": "custom",
+  "extra_services": ["card.files"],
+  "maintainers": ["@BCLWC"],
+  "summary": "Z50II dynamic SD-card hot-swap for 5 IPU subject-detection models (Bird/Animal/Airplane/People/Vehicle) with AFMODEL.CFG persistence"
+}

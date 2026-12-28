@@ -200,9 +200,9 @@ static FxResult send_request(const FxServiceModule *api)
             .size = sizeof item, .version = FX_Z63_MENU2_VERSION,
             .id = "z502_huddemo", .place = FX_Z63_MENU_PLACE_CAT_ASSIST, .order = 20,
             .control = FX_Z63_MENU2_CONTROL_CHOICE, .visible = 1, .enabled = 1,
-            .title_zh = u"HUD demo", .title_en = u"HUD demo",
-            .help_zh = u"Frame and crosshair; saved on card", .help_en = u"Frame and crosshair; saved on card",
-            .option_count = 2, .options = {u"Off", u"On"}
+            .title_zh = u"取景 HUD 叠加", .title_en = u"HUD demo",
+            .help_zh = u"取景画面叠加显示自定义信息", .help_en = u"Frame and crosshair; saved on card",
+            .option_count = 2, .options = {u"关闭", u"开启"}
         };
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_REGISTER, 0, &item, sizeof item);
     }
@@ -212,7 +212,7 @@ static FxResult send_request(const FxServiceModule *api)
     }
     case UPDATE: {
         FxZ63Menu2Update update = {.handle = row, .visible = 1, .enabled = 1, .value = want_on,
-                                   .options = {u"Off", u"On"}};
+                                   .options = {u"关闭", u"开启"}};
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_UPDATE, 0, &update, sizeof update);
     }
     case OPEN: return fx_sdk_open(&client, api, "camera.display.scene", 1);

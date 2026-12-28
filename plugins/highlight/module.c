@@ -4,7 +4,8 @@
 const Plugin plugin = {
     "z502_highlight", HIGHLIGHT_NAME, u"Highlight trim", u"Adds EV only in highlight-weighted metering.",
     HIGHLIGHT_VERSION, FX_Z63_MENU_PLACE_CAT_PHOTO, 0u, 10,
-    "HILIGHT.CFG"
+    "HILIGHT.CFG",
+    u"高光测光微调", u"仅在高光重点测光下增减曝光补偿"
 };
 
 const Label choices[] = {
