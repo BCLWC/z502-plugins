@@ -1,22 +1,26 @@
 /* Menu and requests. One request for each call of the entry, the answer comes with the next call.
  * Fast: the recipe becomes settings of the camera's colour hardware (grade_fit.h). Exact: a table for each pixel, which is
- * computed piece by piece while it is sent, so there is no copy of it here. */
+ * computed piece by piece while it is sent, so there is no copy of it here.
+ * The recipes are also in a third row of the photo i menu, if the Port has it. It is asked between the other requests
+ * and does nothing by itself: a choice there is the same as one in the menu. */
 #include "fenestra_sdk.h"
 #include "port_color_lut.h"
 #include "port_menu.h"
+#include "port_imenu_row.h"
 #include "cube.h"
 #include "recipes.h"
 #include "grade_fit.h"
 #include "log.h"
 
 #define FOLDER "LUTS\\"
-enum { LOOK_MS = 250, WATCH_MS = 1000, LOG_MS = 250, QUIET_MS = 3000 };     /* QUIET: nothing is written while photos are taken */
+enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS = 250, QUIET_MS = 3000 };     /* QUIET: nothing is written while photos are taken */
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX, EXTRA = 6 };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
 #define ALREADY_THERE 0x80000002u           /* the camera's answer when a new file has the name of an old one */
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
 _Static_assert(RECIPE_MAX + 1 + EXTRA <= FX_Z63_MENU2_LIST_MAX, "all rows fit the list");
+_Static_assert(RECIPE_MAX + 1 <= (int)FX_IMENU_ROW_MAX && (int)FX_Z63_MENU2_LIST_LABEL_UTF16 <= (int)FX_IMENU_ROW_NAME, "and the i menu");
 _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 enum { NOT_AS_SHOWN = 2 };
@@ -26,6 +30,7 @@ enum Phase { MENU, REGISTER, LIST, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
 enum Job { IDLE, TEXT, RECIPE, STATUS, WATCH, LOGGING };
 enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED, VIEW_ENDING };
 enum LogView { LOG_FINE, LOG_GONE, LOG_MISSING, LOG_FAILED, LOG_CARD, LOG_FULL };
+enum Rowing { NOT_ROWING, ROW_BIND, ROW_LIST, ROW_ASK, ROW_CLOSE };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
@@ -57,6 +62,12 @@ static struct {
     enum LogView log_view, wrong;           /* why it is off; what went wrong while saving */
     uint32_t save_tries, no_card, mark;     /* mark: begin with the UTF-8 mark */
     uint32_t saves;                         /* the number of the last log file that is known */
+    uint64_t imenu, rowed;                  /* the row of the i menu, and ms: its last answer */
+    enum Rowing rowing;                     /* this request is one for the row. phase and job stay as they are */
+    uint32_t no_row, row_shown, row_at, row_turn;
+    uint32_t lists, row_lists;              /* the number of the recipe list, and of the one in the i menu */
+    enum Note row_note;                     /* what it says about "Off" */
+    uint32_t row_number;
     LutLog lines;
     struct { FxFileRequest file; char text[FX_SERVICE_BYTES - sizeof(FxFileRequest)]; } write;
     ColorLutStatus status;
@@ -176,6 +187,92 @@ static void label(uint32_t i, Text t) {
     else last_row(t);
 }
 
+/* ---- the row of the i menu ---- */
+static uint32_t row_items(void) { return 1u + s.recipes.count; }
+
+/* the same words as in the menu, as far as the row has the letters */
+static void row_name(uint32_t i, char *to) {
+    Text t = {0};
+    if (i) copy(t + 2, s.recipes.item[i - 1u].name, sizeof(s.recipes.item[0].name));
+    else off_row(t);
+    uint32_t n = 0;
+    while (t[n + 2u] >= 0x20u && t[n + 2u] <= 0x7eu) { to[n] = (char)t[n + 2u]; ++n; }
+    if (!t[n + 2u] && n) return;
+    for (uint32_t k = 0; k < FX_Z63_MENU2_LIST_LABEL_UTF16; ++k) t[k] = 0;
+    add_number(t, add(t, 0u, "LUT "), i);
+    for (n = 0; n < FX_IMENU_ROW_NAME; ++n) to[n] = n < FX_Z63_MENU2_LIST_LABEL_UTF16 ? (char)t[n] : 0;
+}
+
+static uint32_t row_active(void) { return s.job == RECIPE ? s.chosen : s.active; }
+
+/* What the row needs now. 0: nothing */
+static int row_next(void) {
+    if ((s.no_row && !s.imenu) || s.now - s.rowed < (s.imenu ? ROW_MS : ROW_AGAIN_MS)) return 0;
+    if (!s.imenu) { s.rowing = ROW_BIND; return 1; }
+    if (s.no_row) { s.rowing = ROW_CLOSE; return 1; }
+    s.rowing = ROW_ASK;
+    if (s.row_shown && s.row_lists == s.lists && s.row_note == s.note && s.row_number == s.number) return 1;
+    s.rowing = ROW_LIST;
+    s.row_shown = s.row_at = 0;
+    s.row_lists = s.lists;
+    s.row_note = s.note;
+    s.row_number = s.number;
+    return 1;
+}
+
+static FxResult submit_row(const FxServiceModule *api) {
+    switch (s.rowing) {
+    case ROW_BIND:
+        return fx_sdk_open(&s.client, api, FX_IMENU_ROW_BINDING, FX_IMENU_ROW_VERSION);
+    case ROW_LIST: {
+        FxImenuRowList list = {0};
+        const uint32_t left = row_items() - s.row_at;
+        list.total = (uint16_t)row_items();
+        list.offset = (uint16_t)s.row_at;
+        list.count = (uint16_t)(left < FX_IMENU_ROW_CHUNK ? left : FX_IMENU_ROW_CHUNK);
+        list.active = (uint16_t)row_active();
+        copy(list.label, "LUT", 4u);
+        for (uint32_t i = 0; i < list.count; ++i) row_name(s.row_at + i, list.name[i]);
+        return fx_sdk_platform(&s.client, api, FX_BIND_CALL, s.imenu, FX_IMENU_ROW_LIST, 0u, &list, sizeof(list));
+    }
+    case ROW_ASK: {
+        const FxImenuRowAsk ask = {(uint16_t)row_active(), s.job == RECIPE};
+        return fx_sdk_platform(&s.client, api, FX_BIND_CALL, s.imenu, FX_IMENU_ROW_ASK, 0u, &ask, sizeof(ask));
+    }
+    default:
+        return fx_sdk_platform(&s.client, api, FX_BIND_CLOSE, s.imenu, 0u, 0u, 0, 0u);
+    }
+}
+
+/* Whatever is wrong with the row, the module goes on without it. */
+static void row_answer(const FxServiceReply *reply) {
+    const enum Rowing was = s.rowing;
+    const uint32_t result = reply->result;
+    s.rowing = NOT_ROWING;
+    s.rowed = s.now;
+    if (result == FX_BUSY) return;              /* later again, a list from its beginning */
+    if (was == ROW_CLOSE) { s.imenu = 0; return; }
+    if (result != FX_OK) {
+        if (was == ROW_ASK && result == FX_STATE) { s.row_shown = 0; return; }      /* it has forgotten the list */
+        if (result != FX_INTERRUPTED && result != FX_STALE) s.no_row = 1u;
+        s.row_shown = 0;
+        if (was != ROW_BIND) s.rowing = ROW_CLOSE;
+        return;
+    }
+    if (was == ROW_BIND) { s.imenu = reply->value[0]; s.rowed = 0; s.no_row = s.imenu ? 0u : 1u; return; }
+    if (was == ROW_LIST) {
+        s.row_at += FX_IMENU_ROW_CHUNK;
+        if (s.row_at < row_items()) s.rowing = ROW_LIST;
+        else s.row_shown = 1u;
+        return;
+    }
+    FxImenuRowReply a;
+    if (reply->bytes != sizeof(a)) { s.no_row = 1u; s.rowing = ROW_CLOSE; return; }
+    copy(&a, reply->data, sizeof(a));
+    if (a.flags & FX_IMENU_ROW_CHOSEN && a.item < row_items()) s.want = a.item;
+    else if (a.flags & FX_IMENU_ROW_ENTERED && !s.recipes.count && s.want == NONE) s.want = 1u;     /* load_row() */
+}
+
 /* ---- what comes next ---- */
 static const char *file_of(uint32_t which) {
     const Recipe *q = &s.recipes.item[s.chosen - 1u];
@@ -222,7 +319,7 @@ static void give_up(enum Note note, uint32_t number) {
     s.note = note;
     s.number = number;
     if (s.job == RECIPE) s.failed = s.chosen;
-    if (s.job == TEXT) s.recipes.count = 0;
+    if (s.job == TEXT) { s.recipes.count = 0; ++s.lists; }
     s.job = IDLE;
     s.file = 0;
     next();
@@ -363,6 +460,7 @@ static FxResult menu(const FxServiceModule *api, uint32_t op, const void *data, 
 }
 
 static FxResult submit(const FxServiceModule *api) {
+    if (s.rowing) return submit_row(api);
     FxFileRequest file = {0};
     switch (s.looking ? POLL : s.phase) {
     case MENU:
@@ -544,10 +642,17 @@ static int chosen(const FxServiceReply *reply) {
     return 1;
 }
 
+static void looked(void);
 /* The answer to a look at the menu while a recipe is loading. Another choice ends the loading, POLL then does it. */
 static int look(const FxServiceReply *reply) {
     if (reply->result == FX_OK) return chosen(reply);       /* there may be more */
     if (reply->result != FX_EMPTY && reply->result != FX_BUSY) return 0;
+    if (s.want == NONE && s.row_shown && row_next()) return 1;
+    looked();
+    return 1;
+}
+
+static void looked(void) {
     s.looking = 0;
     s.looked = s.now;
     if (s.want == s.chosen) s.want = NONE;
@@ -558,7 +663,6 @@ static int look(const FxServiceReply *reply) {
         s.file = 0;
         next();
     }
-    return 1;
 }
 
 /* Is the table still in use, and in live view as the list says? The list is sent again only if not. */
@@ -707,6 +811,11 @@ static int log_answer(const FxServiceReply *reply) {
 
 /* 0: nothing sensible can be done, leave. The Port then takes everything back. */
 static int consume(const FxServiceReply *reply) {
+    if (s.rowing) {
+        row_answer(reply);
+        if (!s.rowing && s.looking) looked();
+        return 1;
+    }
     if (s.looking) return look(reply);
     if (s.job == LOGGING) return log_answer(reply);
     if (s.job == WATCH) {
@@ -721,8 +830,10 @@ static int consume(const FxServiceReply *reply) {
         if (s.ignored) { s.ignored = 0; s.phase = LIST; s.list_at = 0; return 1; }
         /* only the last of several quick choices counts */
         if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
-        else if (log_next()) return 1;
+        else if (!s.row_turn && row_next()) { s.row_turn = 1u; return 1; }      /* then the others have their turn */
+        else if (log_next()) { s.row_turn = 0; return 1; }
         else if (s.active && s.service && s.now - s.watched >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
+        s.row_turn = 0;
         return 1;
     }
     if (reply->result == FX_BUSY && s.tries++ < TRIES) return 1;
@@ -779,6 +890,7 @@ static int consume(const FxServiceReply *reply) {
         s.file = 0;
         if (s.job == TEXT) {
             s.job = IDLE;
+            ++s.lists;
             if (s.recipes.mode) s.fast = s.recipes.mode == 2u;
             if (s.recipes.live_view) { s.live = s.recipes.live_view == 2u; s.live_set = 1u; s.view = VIEW_FINE; }
             live_as_usual();
@@ -851,10 +963,11 @@ static int consume(const FxServiceReply *reply) {
 
 /* STOP may clear the last reply before entry. Do not wait for it. Close one binding for each call, the colours first. */
 static FxResult stop(const FxServiceModule *api) {
-    uint64_t *const open[] = {&s.service, &s.files, &s.card, &s.menu};
+    uint64_t *const open[] = {&s.service, &s.imenu, &s.files, &s.card, &s.menu};
     s.stopping = 1u;
+    s.rowing = NOT_ROWING;
     s.client.pending = 0;
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < sizeof(open) / sizeof(*open); ++i) {
         const uint64_t handle = *open[i];
         *open[i] = 0;
         if (handle) return close(api, handle);

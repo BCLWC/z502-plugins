@@ -19,7 +19,7 @@ int main(void) { puts("skipped: SDK with port_color_lut.h required"); return 0; 
 #include "../grade_fit.c"
 #include "../log.c"
 
-enum { MENU_TOKEN = 51, ROW = 7, FILES_TOKEN = 60, LUT_TOKEN = 89, CARD_TOKEN = 97 };
+enum { MENU_TOKEN = 51, ROW = 7, FILES_TOKEN = 60, LUT_TOKEN = 89, CARD_TOKEN = 97, IMENU_TOKEN = 105 };
 static FxServiceExchange ex;
 static FxServiceModule api;
 #define Q ex.request
@@ -66,6 +66,10 @@ static uint32_t view_asks, view_gone;       /* the second: the camera has no tim
 static uint32_t no_grades, was_table;       /* the answer of a Port without grades; the last COMMIT was a table */
 static uint32_t held;                       /* memory for live view. COMMIT keeps it, only LIVE gives it back */
 
+/* ---- the third row of the i menu, as the Port has it ---- */
+static struct { FxImenuRowReply next; char name[FX_IMENU_ROW_MAX][FX_IMENU_ROW_NAME]; uint32_t total, part, active, busy, was_busy, bound, lists, asks; } imenu;
+static uint32_t imenu_no = FX_ARGUMENT;     /* the answer to the open; FX_OK: it is there */
+
 /* ---- menu ---- */
 static char shown[FX_Z63_MENU2_LIST_MAX][64];
 static uint32_t shown_rows, selected;
@@ -80,7 +84,7 @@ static int refused(uint32_t op) {
     return 1;
 }
 enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE,
-       OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
+       OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
 
 static void photo(void) {
     last_photo = api.time_ms;
@@ -131,6 +135,43 @@ static uint32_t answer_card(FxServiceReply *a) {
     return FX_OK;
 }
 
+static uint32_t answer_imenu(FxServiceReply *a) {
+    assert(imenu.bound);
+    if (switched) { imenu.total = 0; return switched; }
+    if (Q.arg[2] == FX_IMENU_ROW_LIST) {
+        FxImenuRowList v;
+        assert(Q.bytes == sizeof(v));
+        memcpy(&v, Q.data, sizeof(v));
+        if (refused(OP_ROW_LIST)) return fail_result;
+        assert(v.total && v.total <= FX_IMENU_ROW_MAX && v.active < v.total && v.count && v.count <= FX_IMENU_ROW_CHUNK && !strcmp(v.label, "LUT"));
+        if (!v.offset) imenu.part = 0;
+        assert(v.offset == imenu.part && v.offset + v.count <= v.total);
+        for (uint32_t i = 0; i < v.count; ++i) {
+            const size_t n = strnlen(v.name[i], FX_IMENU_ROW_NAME);
+            assert(n && n < FX_IMENU_ROW_NAME);
+            for (size_t k = 0; k < n; ++k) assert(v.name[i][k] >= 0x20 && v.name[i][k] < 0x7f);
+            memcpy(imenu.name[v.offset + i], v.name[i], FX_IMENU_ROW_NAME);
+        }
+        imenu.part += v.count;
+        if (imenu.part == v.total) { imenu.total = v.total; imenu.active = v.active; imenu.next.flags &= ~FX_IMENU_ROW_CHOSEN; ++imenu.lists; }
+        return FX_OK;
+    }
+    FxImenuRowAsk v;
+    assert(Q.arg[2] == FX_IMENU_ROW_ASK && Q.bytes == sizeof(v));
+    memcpy(&v, Q.data, sizeof(v));
+    if (refused(OP_ROW_ASK)) return fail_result;
+    if (!imenu.total) return FX_STATE;
+    assert(v.active < imenu.total && v.busy <= 1);
+    ++imenu.asks;
+    imenu.active = v.active;
+    imenu.busy = v.busy;
+    imenu.was_busy |= v.busy;
+    memcpy(a->data, &imenu.next, sizeof(imenu.next));
+    a->bytes = sizeof(imenu.next);
+    memset(&imenu.next, 0, sizeof(imenu.next));
+    return FX_OK;
+}
+
 static uint32_t answer(FxServiceReply *a) {
     const uint32_t op = (uint32_t)Q.arg[0];
     assert(Q.operation == FX_S_PLATFORM && Q.bytes <= FX_SERVICE_BYTES);
@@ -150,6 +191,15 @@ static uint32_t answer(FxServiceReply *a) {
             a->value[0] = CARD_TOKEN;
             return FX_OK;
         }
+        if (!strcmp((char *)Q.data, FX_IMENU_ROW_BINDING)) {
+            assert(!imenu.bound && Q.arg[1] == FX_IMENU_ROW_VERSION);
+            if (refused(OP_ROW_OPEN)) return fail_result;
+            if (imenu_no) return imenu_no;
+            if (switched) return FX_INTERRUPTED;
+            imenu.bound = 1;
+            a->value[0] = IMENU_TOKEN;
+            return FX_OK;
+        }
         assert(!strcmp((char *)Q.data, COLOR_LUT_NAME) && Q.arg[1] == COLOR_LUT_VERSION && !lut_bound);
         if (refused(OP_LUT)) return fail_result;
         if (switched) return FX_INTERRUPTED;
@@ -159,7 +209,13 @@ static uint32_t answer(FxServiceReply *a) {
     }
     if (op == FX_BIND_CLOSE) {
         /* the answer to the same request got lost before the end */
-        if (s.stopping && ((Q.arg[1] == LUT_TOKEN && !lut_bound) || (Q.arg[1] == CARD_TOKEN && !card_bound))) return FX_STALE;
+        if (s.stopping && ((Q.arg[1] == LUT_TOKEN && !lut_bound) || (Q.arg[1] == CARD_TOKEN && !card_bound) || (Q.arg[1] == IMENU_TOKEN && !imenu.bound))) return FX_STALE;
+        if (Q.arg[1] == IMENU_TOKEN) {
+            assert(imenu.bound);
+            if (refused(OP_ROW_CLOSE)) return fail_result;
+            imenu.bound = imenu.total = 0;
+            return FX_OK;
+        }
         if (Q.arg[1] == LUT_TOKEN) {
             assert(lut_bound);
             held = recording = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
@@ -234,6 +290,7 @@ static uint32_t answer(FxServiceReply *a) {
         return FX_OK;
     }
     if (Q.arg[1] == CARD_TOKEN) return answer_card(a);
+    if (Q.arg[1] == IMENU_TOKEN) return answer_imenu(a);
     assert(Q.arg[1] == LUT_TOKEN && lut_bound);
     if (switched) { held = recording = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0; return switched; }
     if (Q.arg[2] == COLOR_LUT_LOG) {
@@ -359,7 +416,7 @@ static int run(void) {
     for (int i = 0; i < 40000; ++i) {
         const int rc = step();
         if (rc) return rc;
-        if (waiting && s.want == NONE && !event_count && !s.looking && !s.old_list) return 0;
+        if (waiting && s.want == NONE && !event_count && !s.looking && !s.old_list && !s.rowing) return 0;
         waiting = 0;
     }
     assert(!"does not come to rest");
@@ -370,6 +427,7 @@ static void start(void) {
     memset(&ex, 0, sizeof(ex));
     memset(&cam, 0, sizeof(cam));
     memset(&view, 0, sizeof(view));
+    memset(&imenu, 0, sizeof(imenu));
     view_asks = view_gone = 0;
     cam.cache_bytes = 1u << 20;
     free(book);
@@ -387,7 +445,7 @@ static void start(void) {
 }
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
 static void steps_of(unsigned n) { while (n--) assert(!step()); }
-static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); assert(!run()); }
+static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); waiting = 0; assert(!run()); }
 static void expect(uint32_t row, const char *text) {
     if (strcmp(shown[row], text)) { printf("row %u: \"%s\", expected \"%s\"\n", row, shown[row], text); assert(0); }
 }
@@ -557,6 +615,124 @@ static void fast_mode(void) {
     expect(2, "  Mode: fast");
     pick(1);
     assert(cam.active_grid == 1 && !view.on);
+}
+
+/* the third row of the i menu: all of it goes through the requests of the module */
+static void go(uint32_t item) { imenu.next.flags |= FX_IMENU_ROW_CHOSEN; imenu.next.item = (uint16_t)item; rest(400); }
+static void third_row(void) {
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n[Dark]\nshadow=4\n[\xe6\x9a\x97]\nshadow=3\n[Gone]\nbase=NO.CUBE\n");
+    imenu_no = FX_OK;
+    start();
+    s.fast = 1;
+    rest(1500);
+    assert(imenu.bound && imenu.total == 1 && !strcmp(imenu.name[0], "Off") && !opens && !lut_bound);    /* nothing is read yet */
+    /* the user goes there: the list is loaded, nothing is switched on */
+    imenu.next.flags = FX_IMENU_ROW_ENTERED;
+    rest(500);
+    assert(imenu.total == 5 && opens == 1 && !lut_bound && !imenu.active && shown_rows == 11);
+    assert(!strcmp(imenu.name[1], "One") && !strcmp(imenu.name[2], "Dark") && !strcmp(imenu.name[3], "LUT 3") && !strcmp(imenu.name[4], "Gone"));
+    imenu.next.flags = FX_IMENU_ROW_ENTERED;
+    rest(500);
+    assert(opens == 1);
+    /* a choice is the same as one in the menu, and the menu shows it */
+    go(1);
+    rest(2000);
+    check_grade(1);
+    expect(1, "* One");
+    assert(imenu.active == 1 && !imenu.busy && imenu.was_busy && view.on);
+    /* and the other way round */
+    pick(2);
+    rest(200);
+    assert(imenu.active == 2 && imenu.lists == 2);
+    /* another choice while one is loading: only the last one is made ready */
+    const uint32_t had = commits;
+    press(1);
+    while (s.phase != FIT) assert(!step());
+    imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = 3};
+    while (imenu.next.flags) assert(!step());
+    rest(2000);
+    assert(imenu.active == 3 && commits == had + 1);
+    check_grade(3);
+    /* a cube file that is not there: the one before stays, and "Off" says why */
+    go(4);
+    rest(1000);
+    assert(imenu.active == 3 && !imenu.busy && !strcmp(imenu.name[0], "Off (no cube file)") && use_bytes);
+    go(0);
+    rest(300);
+    assert(!imenu.active && !use_bytes && !lut_bound);
+    go(9);                                      /* not an item */
+    assert(!imenu.active);
+    /* no list on the card; the next visit tries again */
+    put_file("RECIPES.TXT", "nonsense\n");
+    pick(6 + 1);
+    rest(300);
+    assert(imenu.total == 1 && !strcmp(imenu.name[0], "Off (list line 1)"));
+    put_file("RECIPES.TXT", "[Dark]\nshadow=4\n");
+    imenu.next.flags = FX_IMENU_ROW_ENTERED;
+    rest(500);
+    assert(imenu.total == 2 && !strcmp(imenu.name[0], "Off"));
+    /* the most there can be */
+    char many[1200] = "";
+    for (int i = 0; i < RECIPE_MAX; ++i) snprintf(many + strlen(many), 40, "[R%d]\nshadow=1\n", i);
+    put_file("RECIPES.TXT", many);
+    pick(4);
+    rest(300);
+    assert(imenu.total == RECIPE_MAX + 1 && !strcmp(imenu.name[RECIPE_MAX], "R31"));
+    go(RECIPE_MAX);
+    rest(2000);
+    assert(imenu.active == RECIPE_MAX);
+
+    /* the row forgets its list, is busy, or loses the binding: it comes back */
+    imenu.total = 0;
+    rest(300);
+    assert(imenu.total == RECIPE_MAX + 1 && imenu.active == RECIPE_MAX);
+    fail(OP_ROW_ASK, FX_BUSY, 5);
+    rest(1000);
+    imenu.total = 0;
+    fail(OP_ROW_LIST, FX_BUSY, 3);
+    rest(1000);
+    assert(imenu.total == RECIPE_MAX + 1 && !fail_times);
+    switched = FX_INTERRUPTED;
+    rest(3000);
+    assert(!imenu.total && !imenu.bound);
+    switched = 0;
+    rest(2500);
+    assert(imenu.total == RECIPE_MAX + 1 && !imenu.active && !strcmp(imenu.name[0], "Off (switched off)"));
+    /* the log has its turn too */
+    s.fast = 1;
+    pick(RECIPE_MAX + 6);
+    rest(500);
+    const uint32_t asks = imenu.asks, logs_ = log_asks;
+    rest(5000);
+    assert(imenu.asks - asks > 50 && log_asks - logs_ >= 15);
+    pick(RECIPE_MAX + 6);
+    /* it does not work: closed, and the rest goes on */
+    for (uint32_t op = OP_ROW_LIST; op <= OP_ROW_ASK; ++op) {
+        start();
+        rest(1500);
+        assert(imenu.bound);
+        if (op == OP_ROW_LIST) imenu.total = 0;
+        fail(op, FX_CAPABILITY, 1);
+        rest(500);
+        assert(!imenu.bound && !fail_times);
+        fail(OP_ROW_OPEN, FX_IO, 1);
+        rest(3000);
+        assert(fail_times == 1);                /* not opened again */
+        fail(0, 0, 0);
+        pick(1);
+        pick(1);
+        assert(s.active == 1);
+    }
+    start();
+    fail(OP_ROW_OPEN, FX_BUSY, 2);              /* another module has it */
+    rest(3500);
+    assert(imenu.bound && imenu.total == 1);
+    imenu_no = FX_ARGUMENT;                     /* an older Port */
+    start();
+    rest(3000);
+    pick(1);
+    assert(!imenu.bound && s.no_row);
 }
 
 static unsigned count_of(const char *what) {
@@ -1205,6 +1381,7 @@ int main(void) {
 
     /* STOP at any moment closes everything the module knows of. The answer to an open may be lost, the Port takes that back */
     put_file("RECIPES.TXT", list);
+    imenu_no = FX_OK;
     for (unsigned logs_ = 0; logs_ < 2; ++logs_) for (unsigned at = 0; at < 1500; at += at < 60 ? 1 : 37) {
         start();
         press(1);
@@ -1220,10 +1397,11 @@ int main(void) {
         api.event = FX_EVENT_STOP;
         if (at & 1) ex.reply.sequence = 0;      /* the last answer got lost */
         int rc = 0;
-        for (int i = 0; i < 6 && !rc; ++i) rc = step();
-        assert(rc == -1 && !menu_bound && lut_bound + (uint32_t)files_bound + card_bound <= (uint32_t)opening);
+        for (int i = 0; i < 7 && !rc; ++i) rc = step();
+        assert(rc == -1 && !menu_bound && lut_bound + (uint32_t)files_bound + card_bound + imenu.bound <= (uint32_t)opening);
     }
 
+    imenu_no = FX_ARGUMENT;
     start();
     fail(OP_LIST, FX_STALE, 1);
     press(1);
@@ -1234,6 +1412,7 @@ int main(void) {
     assert(fenestra_module_entry(0) == 1);
     fast_mode();
     logs();
+    third_row();
     printf("%u requests\n", steps);
     return 0;
 }
