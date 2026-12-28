@@ -23,6 +23,9 @@ CASES = ("cycle", "busy", "unavailable", "bad_data", "invalid_event", "stale",
 PERSIST_CASES = ("persist", "restore", "no_cfg", "corrupt", "short_cfg", "foreign_cfg",
                  "bad_value", "read_close_error", "write_open", "write_short", "write_io",
                  "write_close")
+# Plugins without a refresh interval send Off to the service instead of only closing it.
+OFF_CASES = ("off_stale", "off_interrupted", "off_refused")
+OFF_PLUGINS = ("grid", "highlight", "language", "orientation")
 
 
 def _clean_host_env():
@@ -232,6 +235,8 @@ for directory in directories:
             cases = WAV_CASES if directory.name == "shutter" else ()
         else:
             cases = CASES + PERSIST_CASES + extra
+            if directory.name in OFF_PLUGINS:
+                cases += OFF_CASES
         for case in cases:
             setattr(PluginTests, f"test_{directory.name}_{case}", make_test(directory, case))
     if (directory / "tests").is_dir():
