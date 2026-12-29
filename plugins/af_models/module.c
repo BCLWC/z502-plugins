@@ -59,7 +59,7 @@ static struct {
     char saved_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
     uint32_t boot_restore_mask, cfg_dirty, cfg_tries;
     uint32_t list_dirty_mask, poll_status_needed;
-    uint32_t scanned, apply_again;
+    uint32_t scanned, apply_again, scan_skipped;
     uint64_t now, refresh_due, restore_due;
 } st;
 
@@ -84,10 +84,44 @@ static FxResult cfg_call(const FxServiceModule *api, uint32_t cmd, const void *d
     return fx_sdk_platform(&st.client, api, FX_BIND_CALL, st.cfg, cmd, 0u, data, bytes);
 }
 
+static uint32_t append_u16(uint16_t *dst, uint32_t cap, uint32_t pos, const uint16_t *src) {
+    for (uint32_t i = 0u; pos + 1u < cap && src[i]; ++i) dst[pos++] = src[i];
+    for (uint32_t i = pos; i < cap; ++i) dst[i] = 0u;
+    return pos;
+}
+
+static uint32_t append_dec_u16(uint16_t *dst, uint32_t cap, uint32_t pos, uint32_t v) {
+    uint16_t digits[12];
+    uint32_t n = 11u;
+    digits[n] = 0u;
+    do { digits[--n] = (uint16_t)('0' + (v % 10u)); v /= 10u; } while (v && n > 0u);
+    return append_u16(dst, cap, pos, digits + n);
+}
+
+static const uint16_t *afm_err_zh(uint32_t err) {
+    switch (err) {
+    case AF_MODELS_ERR_ALLOC: return u"内存不足";
+    case AF_MODELS_ERR_NOT_READY: return u"IPU未就绪";
+    case AF_MODELS_ERR_LOCK: return u"IPU忙超时";
+    case AF_MODELS_ERR_OPEN: return u"打不开文件";
+    case AF_MODELS_ERR_READ: return u"读卡失败";
+    case AF_MODELS_ERR_HEADER: return u"文件头无效";
+    case AF_MODELS_ERR_LENGTH: return u"长度不符";
+    case AF_MODELS_ERR_CRC: return u"CRC错误";
+    case AF_MODELS_ERR_SLOT_MISMATCH: return u"槽位不匹配";
+    case AF_MODELS_ERR_CMD_HEAD: return u"架构不兼容";
+    case AF_MODELS_ERR_POOL:
+    case AF_MODELS_ERR_ROM: return u"IPU池异常";
+    case AF_MODELS_ERR_VERIFY: return u"回读校验错";
+    case AF_MODELS_ERR_CHANGED:
+    case AF_MODELS_ERR_RELOAD: return u"机身已重载";
+    case AF_MODELS_ERR_BUSY: return u"相机忙碌";
+    default: return u"上次失败";
+    }
+}
+
 static void put_u16(uint16_t *dst, uint32_t cap, const uint16_t *src) {
-    uint32_t i = 0u;
-    for (; i + 1u < cap && src[i]; ++i) dst[i] = src[i];
-    for (; i < cap; ++i) dst[i] = 0u;
+    (void)append_u16(dst, cap, 0u, src);
 }
 
 static void put_stem(uint16_t *dst, uint32_t cap, uint16_t mark, const char *name) {
@@ -124,19 +158,30 @@ static FxResult submit_update_list(const FxServiceModule *api, uint32_t slot) {
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  内置模型 (加载中...)");
     else if (sstate == AF_MODELS_RESTORE_PENDING)
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  内置模型 (恢复中...)");
-    else if (sstate == AF_MODELS_FAILED)
-        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16,
-                sel == 0u ? u"* 内置模型 (上次失败)" : u"  内置模型 (上次失败)");
-    else if (sstate == AF_MODELS_NOT_READY)
-        put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, u"* 内置模型 (IPU未准备)");
-    else
+    else if (sstate == AF_MODELS_FAILED) {
+        uint32_t p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, 0u,
+                                sel == 0u ? u"* 内置 (" : u"  内置 (");
+        p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, afm_err_zh(st.status.error[slot]));
+        (void)append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u")");
+    } else if (sstate == AF_MODELS_NOT_READY) {
+        const uint32_t e = st.status.error[slot];
+        uint32_t p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, 0u, u"* 内置 (");
+        p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, e ? afm_err_zh(e) : u"IPU未就绪");
+        (void)append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u")");
+    } else
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16,
                 sel == 0u ? u"* 内置模型 / Stock" : u"  内置模型 / Stock");
     for (uint32_t i = 0u; i < n; ++i) {
         put_stem(chunk.labels[1u + i], FX_Z63_MENU2_LIST_LABEL_UTF16,
                  (sel == 1u + i) ? '*' : ' ', st.slot_files[slot][i]);
     }
-    put_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  重新扫描卡内模型");
+    if (st.scan_skipped > 0u) {
+        uint32_t p = append_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, 0u, u"  重新扫描 (跳过");
+        p = append_dec_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, p, st.scan_skipped);
+        (void)append_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u"个)");
+    } else {
+        put_u16(chunk.labels[1u + n], FX_Z63_MENU2_LIST_LABEL_UTF16, u"  重新扫描卡内模型");
+    }
     return menu_call(api, FX_Z63_MENU2_LIST_SET, &chunk, sizeof(chunk));
 }
 
@@ -319,6 +364,7 @@ static void consume_status(const FxServiceReply *r) {
         uint32_t still_busy = 0u;
         for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) {
             if (!had_status || old.state[s] != st.status.state[s] ||
+                old.error[s] != st.status.error[s] ||
                 !str_eq(old.effective_name[s], st.status.effective_name[s]))
                 st.list_dirty_mask |= 1u << s;
             if (st.status.state[s] == AF_MODELS_REQUESTED || st.status.state[s] == AF_MODELS_RESTORE_PENDING)
@@ -403,6 +449,13 @@ static int consume(const FxServiceReply *r) {
         else advance_idle();
         return 1;
     case PH_SCAN:
+        if (r->result == FX_OK && r->bytes == sizeof(AfModelsScanSummary)) {
+            AfModelsScanSummary sum;
+            __builtin_memcpy(&sum, r->data, sizeof(sum));
+            st.scan_skipped = sum.skipped;
+        } else {
+            st.scan_skipped = 0u;
+        }
         st.list_slot = 0u;
         st.phase = PH_LIST_SLOT;
         return 1;

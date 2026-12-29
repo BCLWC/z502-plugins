@@ -26,6 +26,8 @@ static char g_apply_target[AF_MODELS_NAME_BYTES];
 static uint32_t g_master = 1u, g_svc_leased = 0u, g_svc_bound = 0u;
 static uint32_t g_svc_opens = 0u, g_svc_closes = 0u, g_not_ready = 0u;
 static uint32_t g_selected[AF_MODELS_SLOTS];
+static FxZ63Menu2ListChunk g_last_chunk[AF_MODELS_SLOTS];
+static uint32_t g_mock_skipped = 0u;
 static uint64_t g_time = 0u;
 
 static void set_master(uint32_t on) {
@@ -90,6 +92,7 @@ static void handle_request(void) {
                 memcpy(&chunk, q->data, sizeof(chunk));
                 assert(chunk.handle >= 10u && chunk.handle < 10u + AF_MODELS_SLOTS);
                 g_selected[chunk.handle - 10u] = chunk.selected;
+                g_last_chunk[chunk.handle - 10u] = chunk;
                 g_list_updates++; a->result = FX_OK; return;
             }
             if (cmd == FX_Z63_MENU2_EVENT) {
@@ -143,6 +146,7 @@ static void handle_request(void) {
                 sum.slot_count[0] = g_extra_bird_added ? 2u : 1u;
                 sum.slot_count[1] = 1u;
                 sum.total = sum.slot_count[0] + sum.slot_count[1];
+                sum.skipped = g_mock_skipped;
                 memcpy(a->data, &sum, sizeof(sum)); a->bytes = sizeof(sum); a->result = FX_OK; return;
             }
             if (op == AF_MODELS_LIST) {
@@ -325,6 +329,35 @@ static void test_boot_not_ready(void) {
     expect_saved("BIRD_V5.BIN", "ANIMAL_OPT.BIN");
 }
 
+static int u16_contains(const uint16_t *hay, const uint16_t *needle) {
+    for (uint32_t i = 0u; hay[i]; ++i) {
+        uint32_t j = 0u;
+        while (needle[j] && hay[i + j] == needle[j]) ++j;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static void test_error_and_skip_labels(void) {
+    /* Verify skipped-file count appears in refresh row */
+    g_mock_skipped = 2u;
+    push_ev(st.handles[0], 1u + st.slot_count[0]);
+    pump(60u, FX_EVENT_TICK);
+    assert(u16_contains(g_last_chunk[0].labels[1u + st.slot_count[0]], u"跳过2个"));
+
+    /* Verify specific failure labels appear on row 0 */
+    g_svc_status.state[0] = AF_MODELS_FAILED;
+    g_svc_status.error[0] = AF_MODELS_ERR_ALLOC;
+    g_svc_status.effective_name[0][0] = '\0';
+    pump(250u, FX_EVENT_TICK);
+    assert(u16_contains(g_last_chunk[0].labels[0], u"内存不足"));
+
+    g_svc_status.error[0] = AF_MODELS_ERR_CRC;
+    pump(250u, FX_EVENT_TICK);
+    assert(u16_contains(g_last_chunk[0].labels[0], u"CRC错误"));
+    g_mock_skipped = 0u;
+}
+
 int main(void) {
     /* Seed AFMODEL.CFG with saved Bird model to verify cold-boot restore */
     char init_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
@@ -379,6 +412,7 @@ int main(void) {
     test_camera_reload();
     test_boot_master_off();
     test_boot_not_ready();
+    test_error_and_skip_labels();
 
     /* 6. Clean stop */
     pump(10u, FX_EVENT_STOP);
