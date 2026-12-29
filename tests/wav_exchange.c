@@ -818,7 +818,7 @@ int main(int argc, char **argv) {
     if (!strcmp(test, "silent_sound")) {
         boot(service);
         pick_silent(service, 1u);
-        assert(service_silent_sound == 1u && last_silent_val == 1u && !last_silent_failed);
+        assert(service_silent_sound == 1u && last_silent_val == 1u && !last_silent_failed && previews == 1u);
         pick_silent(service, 0u);
         assert(service_silent_sound == 0u && last_silent_val == 0u && service_closes == 1u);
         return 0;
@@ -840,7 +840,7 @@ int main(int argc, char **argv) {
         z502_cfg_encode(cfg_data, "SHUTTR.CFG", name_hash_key("c_nikon.wav"), 4u, 0u);
         cfg_len = Z502_CFG_BYTES;
         boot(service);
-        assert(menu_selected == 4u && accepted == 1u && service_volume == 4u);
+        assert(menu_selected == 4u && accepted == 1u && service_volume == 4u && previews == 0u);
         assert(ascii_label_eq(menu_labels[4] + 2, "c_nikon"));
         return 0;
     }
@@ -850,7 +850,7 @@ int main(int argc, char **argv) {
         z502_cfg_encode(cfg_data, "SHUTTR.CFG", 2u, 2u, 0u);
         cfg_len = Z502_CFG_BYTES;
         boot(service);
-        assert(menu_selected == 2u && accepted == 1u && service_volume == 2u);
+        assert(menu_selected == 2u && accepted == 1u && service_volume == 2u && previews == 0u);
         return 0;
     }
 
@@ -858,7 +858,7 @@ int main(int argc, char **argv) {
         z502_cfg_encode(cfg_data, "SHUTTR.CFG", name_hash_key("a_canon.wav"), 5u, 1u);
         cfg_len = Z502_CFG_BYTES;
         boot(service);
-        assert(menu_selected == 1u && accepted == 1u && service_volume == 5u && service_silent_sound == 1u);
+        assert(menu_selected == 1u && accepted == 1u && service_volume == 5u && service_silent_sound == 1u && previews == 0u);
         return 0;
     }
 
@@ -866,7 +866,7 @@ int main(int argc, char **argv) {
         z502_cfg_encode(cfg_data, "SHUTTR.CFG", 0u, 2u, 1u);
         cfg_len = Z502_CFG_BYTES;
         boot(service);
-        assert(menu_selected == 0u && accepted == 0u && service_silent_sound == 1u);
+        assert(menu_selected == 0u && accepted == 0u && service_silent_sound == 1u && previews == 0u && service_closes == 0u);
         return 0;
     }
 
@@ -957,7 +957,7 @@ int main(int argc, char **argv) {
         z502_cfg_encode(cfg_data, "SHUTTR.CFG", canon, 2u, 1u);
         cfg_len = Z502_CFG_BYTES;
         boot(service);
-        assert(menu_selected == 1u && service_silent_sound == 1u && !service_closes);
+        assert(menu_selected == 1u && service_silent_sound == 1u && !service_closes && previews == 0u);
         lose_service(FX_STALE);
         if (!strcmp(test, "lost_off")) {
             /* Off closes the dead handle; the silent mode sound is still wanted and comes back. */
