@@ -37,7 +37,7 @@
       "name": "color_lut",
       "id": "colorlut",
       "feature": "z502.color_lut",
-      "version": "0.7.0",
+      "version": "0.8.3",
       "menu": "custom",
       "required_services": [
         "z63.menu",
@@ -195,6 +195,21 @@
       ],
       "default_state": "disabled",
       "source_dir": "plugins/shutter"
+    },
+    {
+      "name": "ui_theme",
+      "id": "uitheme",
+      "feature": "z502.ui_theme",
+      "version": "0.2.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.ui.theme",
+        "z63.file",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/ui_theme"
     }
   ]
 }
