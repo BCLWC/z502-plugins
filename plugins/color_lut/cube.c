@@ -241,7 +241,7 @@ static uint8_t *put(uint8_t *o, int64_t v) {
 }
 
 LutResult lut_bake_begin(LutBake *b, const LutRecipe *q) {
-    if (!q || !b || q->base_strength > 100u || q->style_strength > 100u || q->chrome > 2u || q->chrome_blue > 2u) return LUT_E_ARG;
+    if (!q || !b || q->base_strength > 100u || q->style_strength > 100u || q->chrome > 2u || q->chrome_blue > 2u || q->keep > 100u) return LUT_E_ARG;
     if (outside(q->wb_ab, 9) || outside(q->wb_gm, 9) || outside(q->highlight, 4) || outside(q->shadow, 4) || outside(q->saturation, 4)) return LUT_E_ARG;
     if ((q->base && (q->base->grid < 2u || q->base->grid > LUT_MAX_GRID)) || (q->style && (q->style->grid < 2u || q->style->grid > LUT_MAX_GRID))) return LUT_E_ARG;
     const LutRaw *base = q->base_strength ? q->base : 0, *style = q->style_strength ? q->style : 0;
@@ -260,12 +260,16 @@ LutResult lut_bake_begin(LutBake *b, const LutRecipe *q) {
 
 static void color(const LutBake *b, int64_t c[3]) {
     const LutRecipe *q = &b->recipe;
+    const int64_t was[3] = {c[0], c[1], c[2]};
     if (q->wb_ab || q->wb_gm) white_balance(b->gain, c);
     if (q->highlight || q->shadow) tone(q->highlight, q->shadow, c);
     if (q->base) mix_lut(q->base, q->base_strength, c);
     if (q->style) mix_lut(q->style, q->style_strength, c);
     if (q->saturation) saturate(q->saturation, c);
     if (q->chrome || q->chrome_blue) color_chrome(q->chrome, q->chrome_blue, c);
+    if (!q->keep) return;
+    clamp3(c);
+    for (int k = 0; k < 3; ++k) c[k] = (c[k] * (100 - (int64_t)q->keep) + was[k] * (int64_t)q->keep + 50) / 100;
 }
 
 void lut_bake_color(const LutBake *b, const int32_t in[3], int32_t out[3]) {

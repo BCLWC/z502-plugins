@@ -40,6 +40,7 @@ typedef struct {
     int32_t highlight, shadow;              /* -4..4, positive: brighter highlights, deeper shadows */
     int32_t saturation;                     /* -4..4 */
     uint32_t chrome, chrome_blue;           /* 0..2, darkens vivid colours; the second one only blue */
+    uint32_t keep;                          /* 0..100: this much of the picture as it was, after all the others */
 } LutRecipe;
 typedef struct { LutRecipe recipe; int64_t gain[3]; uint32_t grid; } LutBake;
 LutResult lut_bake_begin(LutBake *b, const LutRecipe *recipe);

@@ -78,6 +78,29 @@ int main(void) {
     q = (LutRecipe){.style = &a, .style_strength = 100};
     assert(bake(&q) == 33 && compare(33, 1) < 0.03);
 
+    /* the whole recipe weaker: the same as a weaker file when there is only one, and what comes before it is weaker too */
+    for (uint32_t keep = 0; keep <= 100; keep += 25) {
+        static uint8_t full[sizeof(wire)];
+        q = (LutRecipe){.base = &a, .base_strength = 100, .keep = keep};
+        assert(bake(&q) == 33 && compare(33, 1 - keep / 100.0) < 0.05);
+        q = (LutRecipe){.base = &a, .base_strength = 70, .style = &a, .style_strength = 50, .wb_ab = 9, .shadow = -4, .saturation = 4, .chrome = 2};
+        (void)bake(&q);
+        memcpy(full, wire, sizeof(full));
+        q.keep = keep;
+        (void)bake(&q);
+        for (uint32_t i = 0; i < LUT_MAX_NODES; ++i) {
+            const double r = i % 33 / 32.0, g = i / 33 % 33 / 32.0, u = i / 1089 / 32.0, y = 0.299 * r + 0.587 * g + 0.114 * u;
+            const double was[3] = {255 * y, (u - y) / 1.772 * 255 + 128, (r - y) / 1.402 * 255 + 128};
+            for (uint32_t k = 0; k < 3; ++k) {
+                const double all = (full[6 * i + 2 * k] | full[6 * i + 2 * k + 1] << 8) / 64.0;
+                assert(fabs(value(i, (int)k) - (all + (was[k] - all) * keep / 100)) < 0.05);
+            }
+        }
+    }
+    q = (LutRecipe){.base = &a, .base_strength = 100, .keep = 101};
+    LutBake refused;
+    assert(lut_bake_begin(&refused, &q) == LUT_E_ARG);
+
     /* a small file is sent as it is, or put on 33 nodes when there is more to do; a big one is read as 33 */
     n = cube(9);
     assert(parse(&b, text, n, 768) == LUT_OK && b.grid == 9);
