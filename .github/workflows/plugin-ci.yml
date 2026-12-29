@@ -3,6 +3,7 @@ name: Plugin CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
 
@@ -37,5 +38,12 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: python3 -B tools/check_pr.py origin/main
 
-      - name: Run governance and self-contained per-plugin host tests
+      - name: Export Fenestra SDK from z502-fenestra main
+        run: |
+          git clone --depth 1 --branch main https://github.com/BCLWC/z502-fenestra.git "$RUNNER_TEMP/z502-fenestra"
+          python3 -B "$RUNNER_TEMP/z502-fenestra/fenestra.py" export-sdk --output "$RUNNER_TEMP/fenestra-sdk" --overwrite
+
+      - name: Run governance and host plugin test suite
+        env:
+          FENESTRA_SDK: ${{ runner.temp }}/fenestra-sdk
         run: python3 -B tests/run.py -v

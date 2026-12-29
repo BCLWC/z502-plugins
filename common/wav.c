@@ -99,6 +99,7 @@ static struct {
     uint32_t restore_v[3];
     uint32_t active, file_count, volume, volume_candidate, volume_failed;
     uint32_t silent_sound, silent_candidate, silent_failed, open_for_silent, close_for_silent;
+    uint32_t lost, rebuilt, refresh_silent, silent_kept;
     uint32_t scan_dir_idx, list_offset, read_err;
     enum VolumeJob volume_job;
     char names[WAV_MAX_FILES][WAV_NAME_CHARS + 1u];
@@ -610,6 +611,49 @@ static void wav_restore_apply(void) {
     }
 }
 
+/* The Fenestra master switch went off (FX_INTERRUPTED), or off and on again (FX_STALE): the Port has
+ * dropped the sound, the volume and the silent mode sound, and Core returns the same dead handle until
+ * it is closed. Close it and set up again what the user has chosen, including the choice just made. */
+static int service_lost(const FxServiceReply *reply) {
+    if (reply->result != FX_STALE && reply->result != FX_INTERRUPTED) return 0;
+    const int volume = state.phase == PH_VOL_SET || state.phase == PH_VOL_GET;
+    const int silent = state.phase == PH_SILENT_SET || state.phase == PH_SILENT_GET;
+    const int load = state.phase == PH_SRV_PUBLISH || state.phase == PH_SRV_QUERY ||
+                     state.phase == PH_SRV_PREVIEW || (volume && state.volume_job == VOL_PUBLISH);
+    if (!volume && !silent && !load && state.phase != PH_SRV_CLEAR && state.phase != PH_VOL_ROLLBACK &&
+        state.phase != PH_VOL_PREVIEW && state.phase != PH_SILENT_PREVIEW) return 0;
+    state.restore_v[0] = load ? state.load_target : state.active;
+    state.restore_v[1] = volume ? state.volume_candidate : state.volume;
+    state.restore_v[2] = silent ? state.silent_candidate : (state.silent_sound | state.restore_silent);
+    /* If it cannot be set up again, the record still says On: the user did not turn it off. */
+    state.silent_kept = (state.silent_kept | state.silent_sound | state.restore_silent) &&
+                        (!silent || state.silent_candidate);
+    /* PH_SRV_CLEAR also ends a failed load, which must not replace the saved choice. */
+    if (state.phase != PH_SRV_CLEAR && !state.restoring && state.cfg) {
+        state.cfg_dirty = 1u;
+        state.cfg_tries = 0u;
+    }
+    state.active = 0u;
+    state.silent_sound = 0u;
+    state.restore_silent = 0u;
+    state.refresh_silent = 1u;
+    state.lost = 1u;
+    state.phase = PH_SRV_CLOSE;
+    return 1;
+}
+
+static void lost_service_closed(void) {
+    state.lost = 0u;
+    if (!state.rebuilt) {
+        state.rebuilt = 1u;
+        wav_restore_apply();
+        return;
+    }
+    /* Lost again before the next menu choice: stay Off and keep the saved choice. */
+    state.silent_failed = state.silent_kept;
+    load_failed(FAIL_SERVICE);
+}
+
 static void build_wav_rel_path(char out[64], uint32_t choice) {
     zero_bytes(out, 64u);
     const char *dir = k_scan_dirs[state.dirs[choice - 1u] ? 1u : 0u];
@@ -805,7 +849,7 @@ static FxResult submit(const FxServiceModule *api) {
         w.req.handle = state.cfg_file;
         w.req.bytes = Z502_CFG_BYTES;
         const uint32_t key = state.active ? wav_name_key(state.names[state.active - 1u]) : 0u;
-        z502_cfg_encode(w.record, plugin.cfg, key, state.volume, state.silent_sound);
+        z502_cfg_encode(w.record, plugin.cfg, key, state.volume, state.silent_sound | state.silent_kept);
         return cfg_call(api, FX_FILE_WRITE, 0u, &w, sizeof(w));
     }
     case PH_CFG_WR_CLOSE: {
@@ -857,6 +901,7 @@ static void finish_dir_scan(void) {
 static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
+    if (service_lost(reply)) return 1;
     switch (state.phase) {
     case PH_MENU:
         if (reply->result != FX_OK || !reply->value[0]) return 0;
@@ -988,7 +1033,7 @@ static int consume(const FxServiceReply *reply) {
                 state.phase = PH_SRV_OPEN;
             }
         } else {
-            state.phase = PH_POLL;
+            state.phase = state.refresh_silent ? PH_UPDATE_SILENT : PH_POLL;
         }
         return 1;
     }
@@ -1010,6 +1055,7 @@ static int consume(const FxServiceReply *reply) {
         const uint32_t volume_choice = total - 1u;
         if (ev.handle != state.row || ev.reserved || ev.event != 1u || ev.value >= total)
             return 0;
+        state.rebuilt = 0u;
         if (ev.value == volume_choice) {
             state.volume_candidate = state.volume >= FX_Z502_WAV_VOLUME_MAX ? 1u : state.volume + 1u;
             state.volume_failed = 0u;
@@ -1071,12 +1117,14 @@ static int consume(const FxServiceReply *reply) {
         copy_bytes(&ev, reply->data, sizeof(ev));
         if (ev.handle != state.silent_row || ev.reserved || ev.event != 1u || ev.value > 1u)
             return 0;
+        state.rebuilt = 0u;
         if (ev.value == state.silent_sound && !state.silent_failed) {
             state.phase = PH_POLL;
             return 1;
         }
         state.silent_candidate = ev.value;
         state.silent_failed = 0u;
+        if (!ev.value) state.silent_kept = 0u;
         if (state.service) {
             state.phase = PH_SILENT_SET;
         } else if (state.silent_candidate) {
@@ -1182,9 +1230,11 @@ static int consume(const FxServiceReply *reply) {
         else begin_list_update();
         return 1;
     case PH_SRV_CLOSE:
-        if (reply->result != FX_OK) return 0;
+        if (reply->result != FX_OK && !(state.lost && reply->result == FX_STALE)) return 0;
         state.service = 0u;
-        if (state.close_for_silent) {
+        if (state.lost) {
+            lost_service_closed();
+        } else if (state.close_for_silent) {
             state.close_for_silent = 0u;
             state.phase = PH_UPDATE_SILENT;
         } else {
@@ -1240,6 +1290,7 @@ static int consume(const FxServiceReply *reply) {
             return 1;
         }
         state.silent_sound = state.silent_candidate;
+        state.silent_kept = 0u;
         if (!state.restoring && state.cfg) {
             state.cfg_dirty = 1u;
             state.cfg_tries = 0u;
@@ -1259,6 +1310,7 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     case PH_UPDATE_SILENT:
         if (reply->result != FX_OK) return 0;
+        state.refresh_silent = 0u;
         state.phase = PH_POLL;
         return 1;
     }

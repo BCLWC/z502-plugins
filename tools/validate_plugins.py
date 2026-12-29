@@ -45,6 +45,7 @@ def validate_plugin_dir(plugin_dir: Path, *, require_readme: bool = False) -> di
         raise ValueError(f"{plugin_dir.name}: missing module.c")
     build.plugin_sources(plugin_dir, spec)
     required_svcs = build.required_services(spec)
+    build.stack_bytes(spec)
 
     maintainers = spec.get("maintainers")
     if maintainers is not None:

@@ -24,7 +24,7 @@ static uint32_t queued_event_val;
 
 static uint8_t cfg_data[Z502_CFG_BYTES];
 static uint32_t cfg_len, cfg_writes, cfg_closes;
-static uint8_t wav_start_file[256];
+static uint8_t wav_start_file[4096];
 static uint32_t wav_start_len, wav_read_pos;
 static int open_kind; /* 0=none, 1=cfg, 2=wav_start */
 
@@ -332,5 +332,26 @@ int main(void) {
            last_tone == FX_Z502_REC_BEEP_TONE_CUSTOM && last_vol == 1u);
     assert(pub_calls == 1u && clr_wav_calls == 1u && custom_mask == 1u && preview_calls == 0u);
     assert(cfg_writes == writes_before_reboot);
+
+    /* A data chunk that is not a whole number of frames, with other chunks behind it: only the
+     * 16 whole frames are sound, for every remainder and for a resampled file too. */
+    for (uint32_t extra = 0u; extra < 4u; ++extra) {
+        for (uint32_t half_rate = 0u; half_rate < 2u; ++half_rate) {
+            build_tiny_wav(wav_start_file, &wav_start_len, 16u);
+            z502_cfg_put32(wav_start_file + 40, 64u + extra);
+            if (half_rate) z502_cfg_put32(wav_start_file + 24, 24000u);
+            memset(wav_start_file + wav_start_len, 0x55, sizeof(wav_start_file) - wav_start_len);
+            wav_start_len = sizeof(wav_start_file);
+            click(RB_ITEM_TONE); /* CUSTOM -> CLASSIC */
+            assert(last_tone == FX_Z502_REC_BEEP_TONE_CLASSIC);
+            click(RB_ITEM_TONE);
+            click(RB_ITEM_TONE);
+            pub_bytes[0] = 0u;
+            click(RB_ITEM_TONE);
+            assert(last_tone == FX_Z502_REC_BEEP_TONE_CUSTOM && open_kind == 0);
+            assert(pub_bytes[0] == (half_rate ? 128u : 64u));
+            for (uint32_t i = 0u; !half_rate && i < 64u; ++i) assert(st.pcm[i] == (uint8_t)(i + 1u));
+        }
+    }
     return 0;
 }

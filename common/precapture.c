@@ -6,14 +6,14 @@ enum Action {
     ACT_NONE, ACT_OPEN_MENU, ACT_REGISTER,
     ACT_CFG_BIND, ACT_CFG_RD_OPEN, ACT_CFG_RD_READ, ACT_CFG_RD_CLOSE,
     ACT_CFG_WR_OPEN, ACT_CFG_WRITE, ACT_CFG_WR_CLOSE,
-    ACT_POLL, ACT_OPEN_SERVICE, ACT_STATUS, ACT_SET, ACT_UPDATE
+    ACT_POLL, ACT_OPEN_SERVICE, ACT_CLOSE_SERVICE, ACT_STATUS, ACT_SET, ACT_UPDATE
 };
 
 enum Phase {
     PH_OPEN_MENU, PH_REGISTER,
     PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE,
-    PH_POLL, PH_OPEN_SERVICE, PH_STATUS, PH_SET, PH_UPDATE
+    PH_POLL, PH_OPEN_SERVICE, PH_CLOSE_SERVICE, PH_STATUS, PH_SET, PH_UPDATE
 };
 
 enum Command { CMD_NONE, CMD_ON, CMD_OFF };
@@ -181,6 +181,12 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         return 1;
     }
 
+    if (action == ACT_CLOSE_SERVICE) {
+        state.service = 0u;
+        state.phase = PH_UPDATE;
+        return 1;
+    }
+
     if (action == ACT_STATUS) {
         RawPrecaptureStatus status;
         if (reply->result == FX_OK && status_valid(reply, &status)) {
@@ -188,14 +194,14 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
             state.refresh_due = (uint32_t)now + plugin.refresh_ms;
             return 1;
         }
-        if (reply->result == FX_STALE || reply->result == FX_CLOSE || reply->result == FX_STATE)
-            state.service = 0u;
         state.known = 0u;
         state.command = CMD_NONE;
         state.boot_want_on = 0u;
         state.failure = FAIL_STATUS;
         state.refresh_due = (uint32_t)now + plugin.refresh_ms;
-        state.phase = PH_UPDATE;
+        /* A dead handle must be closed: until then Core answers every open with the same one. */
+        state.phase = (reply->result == FX_STALE || reply->result == FX_CLOSE ||
+                       reply->result == FX_STATE) ? PH_CLOSE_SERVICE : PH_UPDATE;
         return 1;
     }
 
@@ -205,13 +211,12 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
             return 1;
         }
         if (reply->result == FX_STALE || reply->result == FX_CLOSE) {
-            state.service = 0u;
             state.known = 0u;
             state.command = CMD_NONE;
             state.boot_want_on = 0u;
             state.failure = FAIL_STATUS;
             state.refresh_due = (uint32_t)now + plugin.refresh_ms;
-            state.phase = PH_UPDATE;
+            state.phase = PH_CLOSE_SERVICE;
         } else {
             state.phase = PH_STATUS;
         }
@@ -383,6 +388,9 @@ static FxResult submit(const FxServiceModule *api) {
     case PH_OPEN_SERVICE:
         state.awaiting = ACT_OPEN_SERVICE;
         return fx_sdk_open(&state.client, api, plugin.service, plugin.version);
+    case PH_CLOSE_SERVICE:
+        state.awaiting = ACT_CLOSE_SERVICE;
+        return fx_sdk_platform(&state.client, api, FX_BIND_CLOSE, state.service, 0u, 0u, 0, 0u);
     case PH_STATUS:
         state.awaiting = ACT_STATUS;
         return service_call(api, RAW_PRECAPTURE_STATUS, 0, 0u);

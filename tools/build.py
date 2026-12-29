@@ -14,6 +14,10 @@ CAPABILITIES = 0x210000  # FX_SDK_QUERY | FX_SDK_BINDING
 FX_SDK_MENU = 0x100000
 FX_SDK_FILES = 0x040000
 FX_SDK_SIMD = 0x400000
+# The camera's pool of 11 MB holds two stacks for every plugin on the card, 64 KiB each if a WLM does not say.
+# In use were at most 7 KB (task) and 2 KB (module), in color_lut 13 KB and 3 KB.
+NATIVE_STACK = 32768
+USER_STACK = 16384
 FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_orientation.h", "include/port_language.h",
@@ -21,7 +25,7 @@ REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_wav_shutter.h", "include/port_rec_beep.h",
             "include/port_scene_view.h", "include/fenestra_scene_sdk.h",
             "include/port_color_lut.h", "include/port_raw_precapture.h",
-            "include/port_af_models.h"}
+            "include/port_af_models.h", "include/port_imenu_row.h"}
 
 
 def resolve_host_cc():
@@ -126,11 +130,23 @@ def required_capabilities(spec):
     return required
 
 
+def stack_bytes(spec):
+    """Return the bytes of the task's stack and of the module's own, both whole pages."""
+    out = []
+    for key, usual, least in (("native_stack_bytes", NATIVE_STACK, 32768), ("user_stack_bytes", USER_STACK, 4096)):
+        n = spec.get(key, usual)
+        if type(n) is not int or not least <= n <= 262144 or n % 4096:
+            raise ValueError(f"invalid {key} {n!r}: whole pages of 4096, {least}..262144")
+        out.append(n)
+    return tuple(out)
+
+
 def build(sdk, plugin):
     spec = json.loads((plugin / "plugin.json").read_bytes())
     name = validate_package_id(spec.get("id", plugin.name))
     out = ROOT / "build" / plugin.name
     capabilities = required_capabilities(spec)
+    native_stack, user_stack = stack_bytes(spec)
     cmd = [sys.executable, "-B", str(sdk / "build_module.py"), str(plugin / "module.c")]
     for src in plugin_sources(plugin, spec):
         cmd.extend(["--source", str(src)])
@@ -141,6 +157,7 @@ def build(sdk, plugin):
         cmd.extend(["--optional", hex(FX_SDK_SIMD)])
     cmd.extend(["--portable", "--id", name,
                 "--required", hex(capabilities), "--period-ms", "125",
+                "--native-stack-bytes", str(native_stack), "--user-stack-bytes", str(user_stack),
                 "--version", spec["version"], "--feature-id", spec["feature"]])
     for svc in required_services(spec):
         cmd.extend(["--requires", "service:" + svc])

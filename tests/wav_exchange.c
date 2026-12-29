@@ -226,6 +226,9 @@ static uint32_t service_volume = FX_Z502_WAV_VOLUME_DEFAULT, volume_sets, volume
 static uint32_t service_silent_sound, silent_sets, silent_gets, silent_updates, silent_get_wrong;
 static uint32_t last_silent_val = 99u, last_silent_failed;
 static uint32_t srv_open_rc = FX_OK, srv_publish_rc = FX_OK, srv_query_rc = FX_OK;
+/* The Fenestra master switch ended the service: every call on the open handle gets this result
+ * until the handle is closed. srv_dead_next: the same for that many handles opened later. */
+static uint32_t srv_dead, srv_dead_next;
 static uint32_t srv_preview_rc = FX_OK, srv_volume_rc = FX_OK, srv_silent_rc = FX_OK;
 static uint32_t busy_bind, busy_publish, busy_query, busy_preview, busy_volume;
 static uint32_t q_configured = 1u, q_allowed = 1u, q_selected = 1u, q_active = 1u;
@@ -410,6 +413,8 @@ static void serve_until_poll(const char *service) {
             if (!strcmp((const char *)Q.data, Z502_CFG_BINDING)) {
                 response(cfg_no_bind ? FX_EMPTY : FX_OK, cfg_no_bind ? 0u : CFG_TOKEN, 0, 0);
             } else if (!strcmp((const char *)Q.data, service)) {
+                assert(!srv_dead); /* Core would return the same dead handle */
+                if (srv_open_rc == FX_OK && srv_dead_next) { --srv_dead_next; srv_dead = FX_STALE; }
                 if (busy_bind) { --busy_bind; response(FX_BUSY, 0, 0, 0); }
                 else response(srv_open_rc, srv_open_rc == FX_OK ? SERVICE_TOKEN : 0u, 0, 0);
             } else assert(0);
@@ -438,6 +443,9 @@ static void serve_until_poll(const char *service) {
             last_silent_failed = u16_eq(u.options[0], u"关（重试）", FX_Z63_MENU2_OPTION_UTF16) ? 1u : 0u;
             ++silent_updates;
             response(FX_OK, 0, 0, 0);
+            step();
+        } else if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == SERVICE_TOKEN && srv_dead) {
+            response(srv_dead, 0, 0, 0);
             step();
         } else if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == SERVICE_TOKEN) {
             if (Q.arg[2] == FX_Z63_WAV_OP_PUBLISH) {
@@ -499,6 +507,7 @@ static void serve_until_poll(const char *service) {
             step();
         } else if (Q.arg[0] == FX_BIND_CLOSE && Q.arg[1] == SERVICE_TOKEN) {
             ++service_closes;
+            srv_dead = 0u;
             response(FX_OK, 0, 0, 0);
             step();
         } else assert(0);
@@ -522,6 +531,13 @@ static void boot(const char *service) {
 
 static void pick_choice(const char *service, uint32_t value) {
     assert(is_poll());
+    FxZ63MenuHandle h;
+    memcpy(&h, Q.data, sizeof(h));
+    if (h.handle == SILENT_ROW) {
+        response(FX_EMPTY, 0, 0, 0);
+        step();
+        assert(is_poll());
+    }
     FxZ63Menu2Event ev = {ROW, 1u, value, 0u};
     response(FX_OK, 0, &ev, sizeof(ev));
     step();
@@ -553,6 +569,19 @@ static void flush_cfg(const char *service) {
         step();
         if (!is_poll()) serve_until_poll(service);
     }
+}
+
+/* Master switch off: the Port drops the sound and the silent mode sound. */
+static void lose_service(uint32_t rc) {
+    srv_dead = rc;
+    service_silent_sound = 0u;
+    got_pcm_bytes = 0u;
+}
+
+static void expect_saved(uint32_t key, uint32_t volume, uint32_t silent) {
+    uint32_t v[3] = {0};
+    assert(z502_cfg_decode(cfg_data, cfg_len, "SHUTTR.CFG", v));
+    assert(v[0] == key && v[1] == volume && v[2] == silent);
 }
 
 static int16_t pcm_l(uint32_t frame) {
@@ -919,6 +948,66 @@ int main(int argc, char **argv) {
         boot(service);
         api.generation = 4u;
         assert(fenestra_module_entry(&api.base) == 3);
+        return 0;
+    }
+
+    if (!strncmp(test, "lost_", 5)) {
+        /* Saved: a_canon with the silent mode sound. Then the master switch goes off and on. */
+        const uint32_t canon = name_hash_key("a_canon.wav"), leica = name_hash_key("b_leica.wav");
+        z502_cfg_encode(cfg_data, "SHUTTR.CFG", canon, 2u, 1u);
+        cfg_len = Z502_CFG_BYTES;
+        boot(service);
+        assert(menu_selected == 1u && service_silent_sound == 1u && !service_closes);
+        lose_service(FX_STALE);
+        if (!strcmp(test, "lost_off")) {
+            /* Off closes the dead handle; the silent mode sound is still wanted and comes back. */
+            pick_choice(service, 0u);
+            flush_cfg(service);
+            assert(service_closes == 1u && menu_selected == 0u && u16_eq(menu_labels[0] + 2, label_off, 21));
+            assert(service_silent_sound == 1u && last_silent_val == 1u && !last_silent_failed);
+            expect_saved(0u, 2u, 1u);
+            pick_choice(service, 1u);
+            assert(menu_selected == 1u && got_pcm_bytes);
+        } else if (!strcmp(test, "lost_choice")) {
+            pick_choice(service, 2u);
+            flush_cfg(service);
+            assert(service_closes == 1u && menu_selected == 2u && got_pcm_bytes);
+            assert(service_volume == 2u && service_silent_sound == 1u && last_silent_val == 1u);
+            expect_saved(leica, 2u, 1u);
+        } else if (!strcmp(test, "lost_volume")) {
+            pick_choice(service, 4u);
+            flush_cfg(service);
+            assert(menu_selected == 1u && got_pcm_bytes && service_volume == 3u && service_silent_sound == 1u);
+            assert(u16_eq(menu_labels[4] + 2, volume_labels[2], 21));
+            expect_saved(canon, 3u, 1u);
+        } else if (!strcmp(test, "lost_silent")) {
+            pick_silent(service, 0u);
+            flush_cfg(service);
+            assert(menu_selected == 1u && got_pcm_bytes);
+            assert(service_silent_sound == 0u && last_silent_val == 0u && !last_silent_failed);
+            expect_saved(canon, 2u, 0u);
+        } else if (!strcmp(test, "lost_twice")) {
+            /* Dead again right after the reopen: give up, keep the record, work on the next choice. */
+            srv_dead_next = 1u;
+            pick_choice(service, 2u);
+            flush_cfg(service);
+            assert(service_closes == 2u && menu_selected == 0u && u16_eq(menu_labels[0] + 2, label_retry, 21));
+            assert(last_silent_val == 0u && last_silent_failed && !cfg_writes);
+            expect_saved(canon, 2u, 1u);
+            pick_choice(service, 2u);
+            assert(menu_selected == 2u && got_pcm_bytes);
+        } else if (!strcmp(test, "lost_master_off")) {
+            /* The switch is still off: Off is saved, the silent mode sound stays On in the record. */
+            lose_service(FX_INTERRUPTED);
+            srv_open_rc = FX_INTERRUPTED;
+            pick_choice(service, 0u);
+            flush_cfg(service);
+            assert(service_closes == 1u && menu_selected == 0u && last_silent_val == 0u && last_silent_failed);
+            expect_saved(0u, 2u, 1u);
+            srv_open_rc = FX_OK;
+            pick_silent(service, 1u);
+            assert(service_silent_sound == 1u && last_silent_val == 1u && !last_silent_failed);
+        } else assert(0);
         return 0;
     }
 
