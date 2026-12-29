@@ -50,6 +50,7 @@ plugins/color_lut/
 - `"menu"`：`"toggle"`、`"list"` 或 `"custom"`（自定义 `fenestra_module_entry`）。
 - `"sources"`：插件目录内的额外 C/汇编源文件，如 `["cube_parse.c", "np3_parse.c"]`。
 - `"extra_services"`：额外服务依赖，如 `["z63.file"]`。
+- `"native_stack_bytes"` / `"user_stack_bytes"`：任务栈与模块栈的字节数（4096 的整数倍）。不写时为 32768 / 16384；全部插件共用相机 11 MB 的内存池，只有实测不够时才加大（实际用量见开机记录 `BOOT_nnn.TXT` 的 `stacks` 一行）。
 
 ### 3. 在 QEMU 虚拟卡中验证（可选）
 

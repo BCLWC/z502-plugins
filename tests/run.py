@@ -89,6 +89,15 @@ class GovernanceTests(unittest.TestCase):
                          ["z63.menu", "camera.video.orientation", "card.files"])
         self.assertEqual(build.required_capabilities(ordinary), 0x250000)
 
+    def test_stack_bytes(self):
+        self.assertEqual(build.stack_bytes({}), (32768, 16384))
+        self.assertEqual(build.stack_bytes({"native_stack_bytes": 49152, "user_stack_bytes": 4096}), (49152, 4096))
+        for bad in ({"native_stack_bytes": 28672}, {"native_stack_bytes": 40000}, {"native_stack_bytes": 1048576},
+                    {"user_stack_bytes": 0}, {"user_stack_bytes": 6000}, {"user_stack_bytes": "16384"},
+                    {"user_stack_bytes": True}):
+            with self.assertRaises(ValueError):
+                build.stack_bytes(bad)
+
     def test_scene_capabilities(self):
         hud = {"service": "camera.display.scene"}
         self.assertEqual(build.required_capabilities(hud), 0x310000)
