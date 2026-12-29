@@ -155,9 +155,8 @@ static void forward(const ColorLutGrade *g, const V3 in, V3 out) {
         const int16_t *u = g->chroma[2u * k], *v = g->chroma[2u * k + 1u];
         d[k] = (((float)u[a] + (float)(u[b] - u[a]) * part) * c[1] + ((float)v[a] + (float)(v[b] - v[a]) * part) * c[2]) * (1.0f / 256.0f);
     }
-    const float u = c[1] + SECTOR_PART * (d[0] - c[1]), v = c[2] + SECTOR_PART * (d[1] - c[2]);
     const float y = c[0] + MIX_LIGHT[0] * c[1] + MIX_LIGHT[1] * c[2] + SECTOR_LIGHT * d[2];
-    const float cb = MIX[0] * u + MIX[1] * v, cr = MIX[2] * u + MIX[3] * v;
+    const float cb = MIX[0] * d[0] + MIX[1] * d[1], cr = MIX[2] * d[0] + MIX[3] * d[1];
     out[0] = unit((y + 1.402f * cr) * (1.0f / 255.0f));
     out[1] = unit((y - 0.344136f * cb - 0.714136f * cr) * (1.0f / 255.0f));
     out[2] = unit((y + 1.772f * cb) * (1.0f / 255.0f));
@@ -191,8 +190,7 @@ static void collect_chroma(GradeFit *f, const ColorLutGrade *g, uint32_t first, 
         diag[i] += w * a * a;
         diag[j] += w * b * b;
         edge[i] += w * a * b;
-        /* only a part of what the sectors say has an effect */
-        const float off[3] = {(f->color[n].u - u) * (1.0f / SECTOR_PART), (f->color[n].v - v) * (1.0f / SECTOR_PART),
+        const float off[3] = {f->color[n].u - u, f->color[n].v - v,
                               (f->color[n].y - c[0] - MIX_LIGHT[0] * u - MIX_LIGHT[1] * v) * (1.0f / SECTOR_LIGHT)};
         for (uint32_t k = 0; k < 3u; ++k) { rhs[k][i] += w * a * off[k]; rhs[k][j] += w * b * off[k]; }
     }

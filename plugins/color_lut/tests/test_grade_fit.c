@@ -144,6 +144,11 @@ static void as_measured(void) {
         ColorLutGrade g;
         V3 in, out;
         setting(m[0], &g);
+        for (int k = 0; k < 6; ++k)             /* then in one of the two sets alone, the other was the camera's */
+            for (int n = 0; n < 32; ++n) {
+                const float same = k == 0 || k == 3 ? 256.0f : 0.0f;
+                g.chroma[k][n] = (int16_t)nearest(same + 0.5724f * ((float)g.chroma[k][n] - same));
+            }
         source((float)m[1] / 255.0f, (float)m[2] / 255.0f, (float)m[3] / 255.0f, in);
         forward(&g, in, out);
         for (int k = 0; k < 3; ++k) {

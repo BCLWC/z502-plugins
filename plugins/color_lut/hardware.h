@@ -5,18 +5,19 @@
  *   -> our matrix, in linear light: (signal - BLACK) squared -> our curves
  *   -> brightness and two colour differences, with weights of its own
  *   -> brightness through `brightness`, colour differences times `vividness`
- *   -> our hue sectors, of which only a part has an effect: SECTOR_PART, SECTOR_LIGHT for the brightness rows
+ *   -> our hue sectors, the brightness rows times SECTOR_LIGHT
  *   -> the mix of the colour differences of the photo: MIX
  *
- * The 32 hue sectors do not go around the circle. Each quarter has eight, all counted from the blue axis (Cb) on. */
+ * The 32 hue sectors do not go around the circle. Each quarter has eight, all counted from the blue axis (Cb) on.
+ * The camera has two sets of them and mixes what they give, in a proportion that depends on the picture. The Port writes
+ * ours into both, so it does not matter. For the photos of the chart they were in one alone: 0.5724 of their effect. */
 #ifndef HARDWARE_H
 #define HARDWARE_H
 #define BLACK 0.0593f
 #define WEIGHT_R 0.1467f
 #define WEIGHT_G 0.8657f
 #define WEIGHT_B -0.0124f
-#define SECTOR_PART 0.5724f
-#define SECTOR_LIGHT 0.6272f
+#define SECTOR_LIGHT 1.0957f
 static const float MIX[4] = {1.0f, -0.0554f, -0.0747f, 1.0250f}, UNMIX[4] = {1.0041f, 0.0543f, 0.0731f, 0.9795f};
 static const float MIX_LIGHT[2] = {0.0594f, 0.2604f};       /* colour differences -> brightness of the photo */
 /* Brightness after the curves -> brightness of the photo. It goes on below black and above white. */
