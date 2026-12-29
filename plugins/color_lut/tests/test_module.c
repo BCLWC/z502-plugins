@@ -1309,6 +1309,37 @@ static void ready_before(void) {
     }
     idle_ms = 5;
     imenu_no = FX_ARGUMENT;
+    /* choices in the row at any time, in both modes, while others are made ready: the last one is in use in the end */
+    imenu_no = FX_OK;
+    imenu_focus = FX_IMENU_ROW_FOCUS;
+    uint32_t dice = 1;
+    for (uint32_t mode = 0; mode < 2; ++mode) for (idle_ms = 5; idle_ms < 50; idle_ms += 28) {
+        start();
+        usual();
+        s.fast = mode;
+        s.made = 0;
+        pick(1);
+        while (imenu.total != 6) assert(!step());
+        uint32_t last = 0;
+        for (uint32_t i = 0; i < 300; ++i) {
+            dice = dice * 1103515245u + 12345u;
+            const uint32_t to = (dice >> 16) % 5u;
+            if (to == 4u) continue;             /* its cube is missing */
+            if ((dice >> 24) % 8u == 0) forget();
+            imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = (uint16_t)to};
+            last = to;
+            for (uint32_t n = (dice >> 8) % 900u; n; --n) assert(!step());
+            if (i % 4u) continue;
+            const uint64_t end = api.time_ms + 20000u;
+            while (imenu.next.flags || s.want != NONE || s.job == RECIPE || s.active != last) {
+                if (api.time_ms >= end) printf("mode %u idle %u choice %u: %u, but %u is in use\n", mode, idle_ms, i, last, s.active);
+                assert(api.time_ms < end && !step());
+            }
+        }
+    }
+    imenu_focus = 0;
+    idle_ms = 5;
+    imenu_no = FX_ARGUMENT;
     /* the camera refuses it when all are ready: the exact mode, and the cubes it needs are read */
     start();
     usual();
