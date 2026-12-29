@@ -4,7 +4,8 @@
  * settings in both modes: for exact photos it gets its own, before the table, so that a choice is seen at once.
  * The menu is a page of its own: the filters are one level further down, and the rows beside them say what is going on.
  * The recipes are also in a third row of the photo i menu, if the Port has it. It is asked between the other requests
- * and does nothing by itself: a choice there is the same as one in the menu.
+ * and does nothing by itself: a choice there is the same as one in the menu. So is one with the Picture Control button on
+ * the shooting screen, if the user wants that.
  * What the user has set beside the filter is kept on the card. It is read before the list, at the start. */
 #include "fenestra_sdk.h"
 #include "port_color_lut.h"
@@ -22,8 +23,9 @@ enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS 
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
 enum { SETTLE_MS = 500 };                   /* settings are written this long after the last change: the camera may be switched off soon */
-enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, MODE_AT = 2u, MODES = 3u, WEAKER_AT = 8u };       /* the first word of the settings */
+enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, MODE_AT = 2u, MODES = 3u, HAS_BUTTON = 16u, WEAKER_AT = 8u };     /* the first word of the settings */
 enum { ON_NEUTRAL = 2u };                   /* flag of BEGIN, COLOR_LUT_NEUTRAL in newer SDKs. An older Port refuses it, and it is left out */
+enum { FOR_BUTTON = 4u };                  /* operation of the row, FX_IMENU_ROW_BUTTON in newer SDKs, with a word: 1 or 0. An older Port refuses it */
 enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
 /* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
  * beside the one in use first: then a choice needs neither the card nor the computation. READY_NEAR: how long it goes on
@@ -38,9 +40,9 @@ _Static_assert(RECIPE_MAX + 1 <= (int)FX_IMENU_ROW_MAX && (int)FX_Z63_MENU2_LIST
 _Static_assert((int)LUT_MAX_GRID == (int)COLOR_LUT_GRID_MAX, "grid");
 
 /* The rows of the page in their order, after the one that opens it. A choice is one of these, or a filter: 0 is Off. */
-enum Row { PAGE, FILTER, MODE, LIVE_VIEW, STRENGTH, NEUTRAL, REMEMBER, LOAD, STATE, PHOTOS, LAST, LOG_ROW, ROWS };
+enum Row { PAGE, FILTER, MODE, LIVE_VIEW, STRENGTH, NEUTRAL, REMEMBER, BUTTON, LOAD, STATE, PHOTOS, LAST, LOG_ROW, ROWS };
 enum { CHOICE = 1000u };
-static const uint8_t asked_rows[] = {FILTER, MODE, LIVE_VIEW, STRENGTH, NEUTRAL, REMEMBER, LOAD, LOG_ROW};     /* the others are only read */
+static const uint8_t asked_rows[] = {FILTER, MODE, LIVE_VIEW, STRENGTH, NEUTRAL, REMEMBER, BUTTON, LOAD, LOG_ROW};     /* the others are only read */
 enum { ASKED = sizeof(asked_rows), ALWAYS = 3 };        /* the first ones are asked at each look while a recipe loads, one of the rest in turn */
 
 enum { NOT_AS_SHOWN = 2, OUTDATED = RECIPE_MAX + 1, FOREIGN };
@@ -52,7 +54,7 @@ enum Job { IDLE, TEXT, RECIPE, WATCH, LOGGING, MAKING, SHOWING, KEEPING };      
 enum Blind { NOT_BLIND, THIS_TIME, FOR_GOOD };   /* the camera did not take the settings beside a table. Tried again with the next choice, or a new list */
 enum View { VIEW_FINE, VIEW_BUSY, VIEW_MISSING, VIEW_FAILED, VIEW_ENDING };
 enum LogView { LOG_FINE, LOG_GONE, LOG_MISSING, LOG_FAILED, LOG_CARD, LOG_FULL };
-enum Rowing { NOT_ROWING, ROW_BIND, ROW_LIST, ROW_ASK, ROW_CLOSE };
+enum Rowing { NOT_ROWING, ROW_BIND, ROW_LIST, ROW_ASK, ROW_BUTTON, ROW_CLOSE };
 enum Note { FINE, NO_LIST, LIST_LINE, NO_CUBE, CUBE_LINE, CUBE_KIND, CUBE_SHORT, CARD, BUSY, MEMORY, NOT_READY, SWITCHED_OFF, FAILED };
 
 static struct {
@@ -88,6 +90,7 @@ static struct {
     uint32_t weaker, neutral, remember;     /* what the user has set. weaker: 0 is all of the recipe, 3 a quarter */
     uint32_t mode;                          /* the one that the user chose last, as in Recipes. 0: never did. Not the one that memory was left for */
     uint32_t no_neutral;                    /* the camera cannot */
+    uint32_t button, no_button, has_button; /* the Picture Control button changes the filter: wanted; it cannot; what the Port knows, NONE: maybe nothing */
     uint32_t last;                          /* the filter that was chosen last, as a hash of its name. 0: Off */
     uint32_t settled;                       /* the settings were read, or need not be */
     uint32_t kept[2], unkept, keep_tries, not_kept;     /* what the card has; to be written; it could not be */
@@ -238,6 +241,8 @@ static void strengths(FxZ63Menu2Update *u) {
     }
 }
 
+static int cannot_button(void) { return s.no_button || s.no_row; }
+
 static void row_now(uint32_t row, FxZ63Menu2Update *u) {
     static const char *const why[] = {"off", "busy", "not here", "failed", "ending"};
     static const char *const log_why[] = {"off", "switched off", "not here", "failed", "card error", "too many files"};
@@ -249,6 +254,7 @@ static void row_now(uint32_t row, FxZ63Menu2Update *u) {
     case LIVE_VIEW: u->value = s.live; add(a, 0u, why[s.view]); add(b, 0u, "on"); break;
     case STRENGTH: u->value = STRENGTHS - 1u - s.weaker; strengths(u); return;
     case NEUTRAL: u->value = s.neutral && !s.no_neutral; add(a, 0u, s.no_neutral ? "not here" : "off"); add(b, 0u, "on"); break;
+    case BUTTON: u->value = s.button && !cannot_button(); add(a, 0u, cannot_button() ? "not here" : "camera"); add(b, 0u, "next filter"); break;
     case REMEMBER: u->value = s.remember; add(a, 0u, s.not_kept ? "off, not saved" : "off"); add(b, 0u, s.not_kept ? "on, not saved" : "on"); break;
     case STATE: state_text(a); break;
     case PHOTOS: photos_text(a); break;
@@ -291,6 +297,7 @@ static void texts(uint32_t row, FxZ63Menu2Row *r) {
         [STRENGTH] = {"z502_color_lut_strength", u"\u5f3a\u5ea6", u"Strength", FX_Z63_MENU2_CONTROL_CHOICE, STRENGTHS},
         [NEUTRAL] = {"z502_color_lut_neutral", u"\u56fa\u5b9a\u81ea\u7136\u6821\u51c6", u"Neutral base", FX_Z63_MENU2_CONTROL_CHOICE, 2u},
         [REMEMBER] = {"z502_color_lut_remember", u"\u8bb0\u4f4f\u6ee4\u955c", u"Remember filter", FX_Z63_MENU2_CONTROL_CHOICE, 2u},
+        [BUTTON] = {"z502_color_lut_button", u"\u8272\u5f69\u6309\u94ae", u"Picture Ctrl key", FX_Z63_MENU2_CONTROL_CHOICE, 2u},
         [LOAD] = {"z502_color_lut_load", u"\u91cd\u65b0\u8bfb\u53d6\u5217\u8868", u"Reload list", FX_Z63_MENU2_CONTROL_ACTION, 0u},
         [STATE] = {"z502_color_lut_state", u"\u72b6\u6001", u"Status", FX_Z63_MENU2_CONTROL_STATUS, 1u},
         [PHOTOS] = {"z502_color_lut_photos", u"\u5b8c\u6210 / \u8df3\u8fc7", u"Done / skipped", FX_Z63_MENU2_CONTROL_STATUS, 1u},
@@ -333,13 +340,19 @@ static void row_name(uint32_t i, char *to) {
 static int on_the_row(void) { return s.on_row && s.now - s.on_row < READY_NEAR_MS; }
 static uint32_t row_active(void) { return s.job == RECIPE ? s.chosen : s.active; }
 
+/* it has the list as it is now */
+static int row_current(void) { return s.row_shown && s.row_lists == s.lists && s.row_note == s.note && s.row_number == s.number; }
+
 /* What the row needs now. 0: nothing */
 static int row_next(void) {
     if ((s.no_row && !s.imenu) || s.now - s.rowed < (s.imenu ? ROW_MS : ROW_AGAIN_MS)) return 0;
     if (!s.imenu) { s.rowing = ROW_BIND; return 1; }
     if (s.no_row) { s.rowing = ROW_CLOSE; return 1; }
     s.rowing = ROW_ASK;
-    if (s.row_shown && s.row_lists == s.lists && s.row_note == s.note && s.row_number == s.number) return 1;
+    if (row_current()) {
+        if (!s.no_button && s.has_button != s.button) s.rowing = ROW_BUTTON;
+        return 1;
+    }
     s.rowing = ROW_LIST;
     s.row_shown = s.row_at = 0;
     s.row_lists = s.lists;
@@ -367,6 +380,8 @@ static FxResult submit_row(const FxServiceModule *api) {
         const FxImenuRowAsk ask = {(uint16_t)row_active(), s.job == RECIPE};
         return fx_sdk_platform(&s.client, api, FX_BIND_CALL, s.imenu, FX_IMENU_ROW_ASK, 0u, &ask, sizeof(ask));
     }
+    case ROW_BUTTON:
+        return fx_sdk_platform(&s.client, api, FX_BIND_CALL, s.imenu, FOR_BUTTON, 0u, &s.button, sizeof(s.button));
     default:
         return fx_sdk_platform(&s.client, api, FX_BIND_CLOSE, s.imenu, 0u, 0u, 0, 0u);
     }
@@ -380,14 +395,17 @@ static void row_answer(const FxServiceReply *reply) {
     s.rowed = s.now;
     if (result == FX_BUSY) return;              /* later again, a list from its beginning */
     if (was == ROW_CLOSE) { s.imenu = 0; return; }
+    if (was == ROW_BUTTON && result == FX_OK) { s.has_button = s.button; return; }
+    if (was == ROW_BUTTON && result != FX_INTERRUPTED && result != FX_STALE) { s.no_button = 1u; return; }      /* the row stays */
     if (result != FX_OK) {
+        s.has_button = NONE;                    /* it may have forgotten that with the list */
         if (was == ROW_ASK && result == FX_STATE) { s.row_shown = 0; return; }      /* it has forgotten the list */
         if (result != FX_INTERRUPTED && result != FX_STALE) s.no_row = 1u;
         s.row_shown = 0;
         if (was != ROW_BIND) s.rowing = ROW_CLOSE;
         return;
     }
-    if (was == ROW_BIND) { s.imenu = reply->value[0]; s.rowed = 0; s.no_row = s.imenu ? 0u : 1u; return; }
+    if (was == ROW_BIND) { s.imenu = reply->value[0]; s.rowed = 0; s.has_button = NONE; s.no_row = s.imenu ? 0u : 1u; return; }
     if (was == ROW_LIST) {
         s.row_at += FX_IMENU_ROW_CHUNK;
         if (s.row_at < row_items()) s.rowing = ROW_LIST;
@@ -434,7 +452,8 @@ static uint32_t name_hash(const uint16_t *name) {
 }
 
 static void words(uint32_t to[2]) {
-    to[0] = (s.remember ? REMEMBERS : 0u) | (s.neutral ? IS_NEUTRAL : 0u) | s.mode << MODE_AT | s.weaker << WEAKER_AT;
+    to[0] = (s.remember ? REMEMBERS : 0u) | (s.neutral ? IS_NEUTRAL : 0u) | s.mode << MODE_AT |
+            (s.button ? HAS_BUTTON : 0u) | s.weaker << WEAKER_AT;
     to[1] = s.remember ? s.last : 0u;
 }
 
@@ -450,11 +469,12 @@ static void change(void) {
 
 static void settings_read(const uint8_t *data, uint32_t bytes) {
     uint32_t v[3];
-    if (!z502_cfg_decode(data, bytes, SETTINGS, v) || v[2] || v[0] & ~(REMEMBERS | IS_NEUTRAL | MODES << MODE_AT | (STRENGTHS - 1u) << WEAKER_AT)) return;
+    if (!z502_cfg_decode(data, bytes, SETTINGS, v) || v[2] || v[0] & ~(REMEMBERS | IS_NEUTRAL | MODES << MODE_AT | HAS_BUTTON | (STRENGTHS - 1u) << WEAKER_AT)) return;
     const uint32_t mode = v[0] >> MODE_AT & MODES;
     if (mode == MODES) return;
     s.remember = v[0] & REMEMBERS ? 1u : 0u;
     s.neutral = v[0] & IS_NEUTRAL ? 1u : 0u;
+    s.button = v[0] & HAS_BUTTON ? 1u : 0u;
     s.weaker = v[0] >> WEAKER_AT;
     s.mode = mode;
     if (mode) s.fast = mode == 2u;
@@ -659,6 +679,20 @@ static void turn_remember(void) {
     change();
 }
 
+static void turn_button(void) {
+    if (s.button == s.to && !s.no_button) return;
+    s.button = s.to;
+    s.no_button = 0;
+    change();
+}
+/* These have nothing to do with the recipe, also while one is loading. */
+static int turn_aside(uint32_t row) {
+    if (row == CHOICE + REMEMBER) turn_remember();
+    else if (row == CHOICE + BUTTON) turn_button();
+    else return 0;
+    return 1;
+}
+
 static void choose(uint32_t row) {
     const uint32_t interrupted = s.interrupted;
     s.reopened = s.interrupted = 0;
@@ -671,7 +705,7 @@ static void choose(uint32_t row) {
         again(interrupted ? interrupted : other ? s.active : 0u);
         return;
     }
-    if (row == CHOICE + REMEMBER) { turn_remember(); next(); return; }
+    if (turn_aside(row)) { next(); return; }
     if (row == CHOICE + MODE) {
         s.mode = s.to ? 2u : 1u;
         change();
@@ -694,7 +728,7 @@ static void choose(uint32_t row) {
     else {
         /* the files may be others now */
         s.job = TEXT;
-        s.no_hardware = s.no_neutral = 0;
+        s.no_hardware = s.no_neutral = s.no_button = 0;
         s.blind = NOT_BLIND;
         s.old_list = 1u;
         s.active = s.cube[0].grid = s.cube[1].grid = 0;
@@ -1047,7 +1081,7 @@ static int look(const FxServiceReply *reply) {
 static void looked(void) {
     s.looking = 0;
     s.looked = s.now;
-    if (s.want == CHOICE + REMEMBER) { turn_remember(); s.want = NONE; }
+    if (turn_aside(s.want)) s.want = NONE;
     if (s.job == MAKING || s.job == SHOWING) {
         /* one made ready beforehand can wait, the settings cannot: the user may switch off now */
         const int waits = s.job == MAKING && keep_due();
@@ -1255,11 +1289,12 @@ static int consume(const FxServiceReply *reply) {
             /* the menu has moved its own mark to the choice that was ignored */
             if (s.ignored) { s.ignored = 0; show_list(); return 1; }
         }
-        /* each answer without news costs a pause: the row where the user is does not wait for all the others */
-        if (s.want == NONE && s.row_shown && on_the_row()) {
+        /* each answer without news costs a pause: the row where the user is does not wait for all the others. Nor does the
+         * button, but then the user is about to take photos: the filters are made ready as slowly as ever. */
+        if (s.want == NONE && s.row_shown && (on_the_row() || s.has_button == 1u)) {
             if (!s.near_turn && row_next()) { s.near_turn = 1u; return 1; }     /* and what may be chosen next is made between its questions */
             s.near_turn = 0;
-            if (keep_next() || make_next()) return 1;       /* the choice first: all the others take seconds */
+            if (on_the_row() && (keep_next() || (row_current() && make_next()))) return 1;       /* the choice first: all the others take seconds */
         }
         if (ask_next()) {
             /* a round takes seconds, and the camera keeps no more than one or two of C30 */

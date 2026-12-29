@@ -78,8 +78,9 @@ static void nothing(void) {
 }
 
 /* ---- the third row of the i menu, as the Port has it ---- */
-static struct { FxImenuRowReply next; char name[FX_IMENU_ROW_MAX][FX_IMENU_ROW_NAME]; uint32_t total, part, active, busy, was_busy, bound, lists, asks; } imenu;
+static struct { FxImenuRowReply next; char name[FX_IMENU_ROW_MAX][FX_IMENU_ROW_NAME]; uint32_t total, part, active, busy, was_busy, bound, lists, asks, button, buttons; } imenu;
 static uint32_t imenu_focus;                /* flags that every answer of the row has */
+static uint32_t button_no;                  /* the answer to FOR_BUTTON; 0: the Port has it */
 static uint32_t imenu_no = FX_ARGUMENT;     /* the answer to the open; FX_OK: it is there */
 
 /* ---- menu ---- */
@@ -113,7 +114,7 @@ static int refused(uint32_t op) {
     return 1;
 }
 enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE,
-       OP_SHOW, OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE, OP_KEPT_OPEN, OP_KEPT_READ };
+       OP_SHOW, OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_BUTTON, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE, OP_KEPT_OPEN, OP_KEPT_READ };
 
 static void photo(void) {
     last_photo = api.time_ms;
@@ -191,7 +192,7 @@ static uint32_t answer_card(FxServiceReply *a) {
 
 static uint32_t answer_imenu(FxServiceReply *a) {
     assert(imenu.bound);
-    if (switched) { imenu.total = 0; return switched; }
+    if (switched) { imenu.total = imenu.button = 0; return switched; }
     if (Q.arg[2] == FX_IMENU_ROW_LIST) {
         FxImenuRowList v;
         assert(Q.bytes == sizeof(v));
@@ -211,11 +212,22 @@ static uint32_t answer_imenu(FxServiceReply *a) {
         if (imenu.part == v.total) { imenu.total = v.total; imenu.active = v.active; imenu.next.flags &= ~FX_IMENU_ROW_CHOSEN; ++imenu.lists; }
         return FX_OK;
     }
+    if (Q.arg[2] == FOR_BUTTON) {
+        uint32_t use;
+        assert(Q.bytes == sizeof(use) && imenu.total);
+        memcpy(&use, Q.data, sizeof(use));
+        assert(use <= 1);
+        if (refused(OP_ROW_BUTTON)) return fail_result;
+        if (button_no) return button_no;
+        imenu.button = use;
+        ++imenu.buttons;
+        return FX_OK;
+    }
     FxImenuRowAsk v;
     assert(Q.arg[2] == FX_IMENU_ROW_ASK && Q.bytes == sizeof(v));
     memcpy(&v, Q.data, sizeof(v));
     if (refused(OP_ROW_ASK)) return fail_result;
-    if (!imenu.total) return FX_STATE;
+    if (!imenu.total) { imenu.button = 0; return FX_STATE; }
     assert(v.active < imenu.total && v.busy <= 1);
     ++imenu.asks;
     imenu.active = v.active;
@@ -269,7 +281,7 @@ static uint32_t answer(FxServiceReply *a) {
         if (Q.arg[1] == IMENU_TOKEN) {
             assert(imenu.bound);
             if (refused(OP_ROW_CLOSE)) return fail_result;
-            imenu.bound = imenu.total = 0;
+            imenu.bound = imenu.total = imenu.button = 0;
             return FX_OK;
         }
         if (Q.arg[1] == LUT_TOKEN) {
@@ -907,7 +919,7 @@ static void third_row(void) {
     rest(3000);
     assert(!imenu.total && !imenu.bound);
     switched = 0;
-    rest(2500);
+    rest(6000);
     assert(imenu.total == RECIPE_MAX + 1 && !imenu.active && !strcmp(imenu.name[0], "Off (switched off)"));
     /* the log has its turn too */
     usual();
@@ -1043,6 +1055,97 @@ static void power(void) {
     s.begun = 0;
     s.started = api.time_ms;
 }
+/* the Picture Control button: the Port is told only what the user wants, again whenever it may have forgotten it */
+static void button(void) {
+    enum { ONE_ = 1, DARK };
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n[Dark]\nshadow=4\n");
+    kept_bytes = 0;
+    power();
+    rest(5000);
+    says(BUTTON, "Picture Ctrl key: camera");
+    assert(imenu.total == 3 && !imenu.button && imenu.buttons == 1 && !keeps);         /* as delivered it is the camera's */
+    turn(BUTTON, 1);
+    rest(3000);
+    says(BUTTON, "Picture Ctrl key: next filter");
+    assert(imenu.button && imenu.buttons == 2 && keeps == 1 && !s.active);
+    const uint32_t lists = imenu.lists;
+    go(ONE_);
+    rest(3000);
+    all_of(ONE_);
+    assert(imenu.button && imenu.buttons == 2 && imenu.lists == lists);
+    /* kept without "Remember filter" */
+    power();
+    rest(6000);
+    says(BUTTON, "Picture Ctrl key: next filter"); says(REMEMBER, "Remember filter: off"); says(STRENGTH, "Strength: 100%");
+    assert(imenu.button && !s.active && !keeps);
+    /* the list again, the row without its list, Fenestra off and on, the Port busy */
+    pick(DARK + 3);                             /* Reload list */
+    rest(1500);
+    assert(imenu.button && imenu.lists >= 2);
+    imenu.total = imenu.button = 0;
+    rest(500);
+    assert(imenu.total == 3 && imenu.button);
+    switched = FX_INTERRUPTED;
+    rest(3000);
+    assert(!imenu.button);
+    switched = 0;
+    rest(3000);
+    assert(imenu.total == 3 && imenu.button);
+    fail(OP_ROW_BUTTON, FX_BUSY, 4);
+    turn(BUTTON, 0);
+    rest(1500);
+    assert(!fail_times && !imenu.button);
+    says(BUTTON, "Picture Ctrl key: camera");
+    /* the row is closed for another reason than that the Port has forgotten: off is told as well as on */
+    turn(BUTTON, 1);
+    rest(1000);
+    assert(imenu.button);
+    /* while a filter is loading: neither waits for the other */
+    forget();
+    press(ONE_);
+    while (s.phase != FIT) assert(!step() && steps < STEPS_MAX);
+    set_to(BUTTON, 0);
+    rest(3000);
+    assert(!imenu.button && s.active == ONE_);
+    all_of(ONE_);
+    power();
+    rest(6000);
+    says(BUTTON, "Picture Ctrl key: camera");
+    /* a Port with the row and without this: said in the menu, the row works, and it is tried again when the user asks */
+    static const uint32_t no[] = {FX_ARGUMENT, FX_CAPABILITY};
+    for (uint32_t i = 0; i < 2; ++i) {
+        button_no = no[i];
+        power();
+        rest(5000);
+        says(BUTTON, "Picture Ctrl key: not here");
+        const uint32_t closed = imenu.bound;
+        turn(BUTTON, 1);
+        rest(2000);
+        says(BUTTON, "Picture Ctrl key: not here");
+        go(DARK);
+        rest(2000);
+        all_of(DARK);
+        assert(closed && imenu.bound && !imenu.button);
+        button_no = 0;                      /* wanted all the same, and there after the next start */
+        power();
+        rest(5000);
+        says(BUTTON, "Picture Ctrl key: next filter");
+        assert(imenu.button);
+        turn(BUTTON, 0);
+        rest(2000);
+    }
+    /* no row at all */
+    kept_bytes = 0;
+    power();
+    imenu_no = FX_ARGUMENT;
+    rest(5000);
+    says(BUTTON, "Picture Ctrl key: not here");
+    assert(s.no_row);
+    pick(ONE_);
+    all_of(ONE_);
+}
+
 static void settings(void) {
     static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n[Dark]\nshadow=4\n";
     enum { ONE_ = 1, BOTH, DARK };
@@ -1377,13 +1480,14 @@ static void settings(void) {
         rest(i % 4u ? 7000 : 100);
         for (uint32_t k = 0; k < 12; ++k) {
             dice = dice * 1103515245u + 12345u;
-            const uint32_t what = (dice >> 16) % 8u, to = (dice >> 20) % 4u;
+            const uint32_t what = (dice >> 16) % 9u, to = (dice >> 20) % 4u;
             if (event_count > 5) assert(!run());
             if (what < 3) { if (s.recipes.count && !s.old_list) set_to(FILTER, to); }
             else if (what == 3) set_to(STRENGTH, to);
             else if (what == 4) set_to(NEUTRAL, to & 1u);
             else if (what == 5) set_to(REMEMBER, to != 0);
             else if (what == 6) set_to(MODE, to & 1u);
+            else if (what == 7) set_to(BUTTON, to & 1u);
             else set_to(LIVE_VIEW, to & 1u);
             for (uint32_t n = (dice >> 8) % 300u; n; --n) assert(!step());
         }
@@ -1391,11 +1495,11 @@ static void settings(void) {
         for (const uint64_t end = api.time_ms + 20000u; s.unkept;) assert(!step() && api.time_ms < end);
         assert(!run());
         all_of(s.active);
-        const uint32_t was = s.active, weak = s.weaker, neutral = s.neutral, keep = s.remember, quick = s.fast;
-        assert(!s.unkept && !s.not_kept);
+        const uint32_t was = s.active, weak = s.weaker, neutral = s.neutral, keep = s.remember, quick = s.fast, key = s.button;
+        assert(!s.unkept && !s.not_kept && imenu.button == key);
         power();
         rest(8000);
-        assert(s.weaker == weak && s.neutral == neutral && s.remember == keep && s.fast == quick && s.active == (keep ? was : 0));
+        assert(s.weaker == weak && s.neutral == neutral && s.remember == keep && s.fast == quick && s.active == (keep ? was : 0) && s.button == key && imenu.button == key);
         all_of(s.active);
     }
     kept_bytes = 0;
@@ -2397,6 +2501,7 @@ int main(void) {
     ready_before();
     logs();
     third_row();
+    button();
     settings();
     printf("%u requests\n", steps);
     return 0;
