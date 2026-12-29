@@ -32,6 +32,10 @@ static float root(float x) {
     float r;
     __asm__("fsqrt %s0, %s1" : "=w"(r) : "w"(x));
     return r;
+#elif defined(__x86_64__) /* the tests on a computer, without the mathematics library */
+    float r;
+    __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+    return r;
 #else
     return __builtin_sqrtf(x);
 #endif
