@@ -532,7 +532,7 @@ static void start(void) {
     book = 0;
     book_size = card_bound = book_open = writes = books = recording = last_taken = log_asks = restores = no_log = switched = 0;
     last_photo = 0;
-    keep_open = keeps = card_is_out = no_base = photo_base = view_base = base_coming = 0;
+    kept_bytes = keep_open = keeps = card_is_out = no_base = photo_base = view_base = base_coming = 0;
     lut_bound = menu_bound = registered = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
     waiting = 0;
@@ -545,7 +545,7 @@ static void start(void) {
     s.live_set = 1;
     s.made = NEVER;             /* recipes are made ready only in ready_before() and on the third row */
 }
-static void usual(void) { s.fast = 1; s.live_set = 0; }     /* what the camera begins with */
+static void usual(void) { s.fast = 1; s.mode = s.live_set = 0; }     /* what the camera begins with */
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
 static void steps_of(unsigned n) { while (n--) assert(!step() && steps < STEPS_MAX); }
 static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); waiting = 0; assert(!run()); }
@@ -808,7 +808,8 @@ static void fast_mode(void) {
     expect(0, "  Off (failed)");
     expect(ONE_, "* One");
     fail(0, 0, 0);
-    /* the list decides */
+    /* the list decides, for somebody who has not chosen a mode */
+    s.mode = 0;
     put_file("RECIPES.TXT", "mode=exact\n[One]\nbase=ONE.CUBE\n");
     pick(RELOAD);
     expect(2, "  Mode: exact");
@@ -1033,7 +1034,9 @@ static void all_of(uint32_t recipe) {
 }
 /* the camera is switched off and on again */
 static void power(void) {
+    const uint32_t kept = kept_bytes;
     start();
+    kept_bytes = kept;
     usual();
     imenu_no = FX_OK;
     s.no_row = 0;
@@ -1213,6 +1216,55 @@ static void settings(void) {
         rest(3000);
     }
     idle_ms = 5;
+    /* the mode that was chosen last, also without a filter and whatever the list says; not one that memory was left for */
+    turn(REMEMBER, 0);
+    for (uint32_t i = 0; i < 12; ++i) {
+        const uint32_t mode = i & 1u, says_fast = i / 2u % 3u;      /* the list: nothing, fast, exact */
+        static const char *const first[] = {"", "mode=fast\n", "mode=exact\n"};
+        char text[sizeof(list) + 16];
+        snprintf(text, sizeof(text), "%s%s", first[says_fast], list);
+        put_file("RECIPES.TXT", text);
+        kept_bytes = 0;
+        power();
+        rest(4000);
+        assert(!s.fast == (says_fast == 2u));       /* nobody has chosen: that of the list */
+        if (i >= 6) pick(BOTH);
+        turn(MODE, !mode);
+        turn(MODE, mode);
+        rest(1500);
+        assert(kept_bytes == 32 && !card_bound);
+        for (uint32_t again = 0; again < 2; ++again) {
+            power();
+            rest(6000);
+            assert(s.fast == !mode && !keeps);
+            says(MODE, mode ? "Mode: exact" : "Mode: fast");
+            press(CHOICE + LOAD);
+            assert(!run() && s.fast == !mode);
+            pick(ONE_);
+            all_of(ONE_);
+            turn(STRENGTH, again ? 3 : 1);          /* another setting does not lose it */
+            rest(3000);
+            assert(keeps == 1);
+        }
+    }
+    put_file("RECIPES.TXT", list);
+    kept_bytes = 0;
+    power();
+    rest(4000);
+    pick(ONE_);
+    fail(OP_BEGIN, FX_BUDGET, 9);
+    turn(MODE, 1);
+    fail(0, 0, 0);
+    assert(s.fast);                                 /* no room for a table */
+    turn(STRENGTH, 2);
+    rest(3000);
+    power();
+    rest(6000);
+    assert(!s.fast);                                /* it is tried again */
+    turn(STRENGTH, 3);
+    turn(MODE, 0);
+    turn(REMEMBER, 1);
+    rest(3000);
     power();
     rest(8000);
     pick(DARK);
@@ -1268,7 +1320,7 @@ static void settings(void) {
         if (i < 32) kept_file[i] ^= 0x10;
         else if (i == 32) kept_bytes = 16;
         else if (i == 33) kept_bytes = 1;
-        else if (i < 37) z502_cfg_encode(kept_file, "COLORLUT.CFG", i == 34 ? 0x401 : i == 35 ? 5 : 1, 7, i == 36);
+        else if (i < 37) z502_cfg_encode(kept_file, "COLORLUT.CFG", i == 34 ? 0x401 : i == 35 ? 13 : 1, 7, i == 36);
         power();
         if (i > 36) fail(i & 1 ? OP_KEPT_OPEN : OP_KEPT_READ, i == 39 ? FX_BOUNDS : FX_IO, 1);
         rest(8000);
@@ -1339,11 +1391,11 @@ static void settings(void) {
         for (const uint64_t end = api.time_ms + 20000u; s.unkept;) assert(!step() && api.time_ms < end);
         assert(!run());
         all_of(s.active);
-        const uint32_t was = s.active, weak = s.weaker, neutral = s.neutral, keep = s.remember;
+        const uint32_t was = s.active, weak = s.weaker, neutral = s.neutral, keep = s.remember, quick = s.fast;
         assert(!s.unkept && !s.not_kept);
         power();
         rest(8000);
-        assert(s.weaker == weak && s.neutral == neutral && s.remember == keep && s.active == (keep ? was : 0));
+        assert(s.weaker == weak && s.neutral == neutral && s.remember == keep && s.fast == quick && s.active == (keep ? was : 0));
         all_of(s.active);
     }
     kept_bytes = 0;

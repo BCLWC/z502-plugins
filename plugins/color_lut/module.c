@@ -22,7 +22,7 @@ enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS 
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
 enum { SETTLE_MS = 500 };                   /* settings are written this long after the last change: the camera may be switched off soon */
-enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, WEAKER_AT = 8u };       /* the first word of the settings */
+enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, MODE_AT = 2u, MODES = 3u, WEAKER_AT = 8u };       /* the first word of the settings */
 enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
 /* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
  * beside the one in use first: then a choice needs neither the card nor the computation. READY_NEAR: how long it goes on
@@ -85,6 +85,7 @@ static struct {
     enum View view;                         /* why it is off */
     enum Blind blind;
     uint32_t weaker, neutral, remember;     /* what the user has set. weaker: 0 is all of the recipe, 3 a quarter */
+    uint32_t mode;                          /* the one that the user chose last, as in Recipes. 0: never did. Not the one that memory was left for */
     uint32_t no_neutral;                    /* the camera cannot */
     uint32_t last;                          /* the filter that was chosen last, as a hash of its name. 0: Off */
     uint32_t settled;                       /* the settings were read, or need not be */
@@ -432,7 +433,7 @@ static uint32_t name_hash(const uint16_t *name) {
 }
 
 static void words(uint32_t to[2]) {
-    to[0] = (s.remember ? REMEMBERS : 0u) | (s.neutral ? IS_NEUTRAL : 0u) | s.weaker << WEAKER_AT;
+    to[0] = (s.remember ? REMEMBERS : 0u) | (s.neutral ? IS_NEUTRAL : 0u) | s.mode << MODE_AT | s.weaker << WEAKER_AT;
     to[1] = s.remember ? s.last : 0u;
 }
 
@@ -448,10 +449,15 @@ static void change(void) {
 
 static void settings_read(const uint8_t *data, uint32_t bytes) {
     uint32_t v[3];
-    if (!z502_cfg_decode(data, bytes, SETTINGS, v) || v[2] || v[0] & ~(REMEMBERS | IS_NEUTRAL | (STRENGTHS - 1u) << WEAKER_AT)) return;
+    if (!z502_cfg_decode(data, bytes, SETTINGS, v) || v[2] || v[0] & ~(REMEMBERS | IS_NEUTRAL | MODES << MODE_AT | (STRENGTHS - 1u) << WEAKER_AT)) return;
+    const uint32_t mode = v[0] >> MODE_AT & MODES;
+    if (mode == MODES) return;
     s.remember = v[0] & REMEMBERS ? 1u : 0u;
     s.neutral = v[0] & IS_NEUTRAL ? 1u : 0u;
     s.weaker = v[0] >> WEAKER_AT;
+    s.mode = mode;
+    if (mode) s.fast = mode == 2u;
+    live_as_usual();
     s.last = s.remember ? v[1] : 0u;
     words(s.kept);
 }
@@ -666,6 +672,8 @@ static void choose(uint32_t row) {
     }
     if (row == CHOICE + REMEMBER) { turn_remember(); next(); return; }
     if (row == CHOICE + MODE) {
+        s.mode = s.to ? 2u : 1u;
+        change();
         if (s.fast == s.to) again(interrupted);     /* there and back again */
         else turn_mode(interrupted ? interrupted : s.active);
         return;
@@ -1338,7 +1346,7 @@ static int consume(const FxServiceReply *reply) {
         else if (s.job == TEXT) {
             s.job = IDLE;
             ++s.lists;
-            if (s.recipes.mode) s.fast = s.recipes.mode == 2u;
+            if (s.recipes.mode && !s.mode) s.fast = s.recipes.mode == 2u;     /* the list is for those who have not chosen */
             if (s.recipes.live_view) { s.live = s.recipes.live_view == 2u; s.live_set = 1u; s.view = VIEW_FINE; }
             live_as_usual();
             recall();
