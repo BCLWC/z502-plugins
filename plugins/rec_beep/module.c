@@ -563,8 +563,12 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
     if (st.phase == PH_CFG_RD_OPEN) {
         if (reply->result == FX_OK && reply->value[0]) {
             st.cfg_file = reply->value[0];
+            st.cfg_tries = 0u;
             st.phase = PH_CFG_RD_READ;
+        } else if (reply->result != FX_EMPTY && ++st.cfg_tries < 4u) {
+            st.phase = PH_CFG_RD_OPEN;
         } else {
+            st.cfg_tries = 0u;
             st.phase = PH_UPDATE;
         }
         return 1;

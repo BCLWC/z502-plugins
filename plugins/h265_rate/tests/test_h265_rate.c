@@ -71,6 +71,7 @@ static void dispatch_exchange(void) {
                 memcpy(g_cfg_disk, w.record, Z502_CFG_BYTES);
                 g_cfg_present = 1u;
                 g_cfg_writes++;
+                rep->value[0] = Z502_CFG_BYTES;
             } else if (cmd == FX_FILE_CLOSE) {
                 FxFileRequest fr;
                 memcpy(&fr, req->data, sizeof(fr));

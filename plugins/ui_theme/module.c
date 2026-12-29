@@ -114,6 +114,7 @@ static struct {
     enum Note note;
     uint32_t active_bg, active_pal, bg_crc, key;
     uint32_t saved_bg, saved_pal, pending_save;
+    uint32_t restoring, restore_wait, restore_tries, cfg_rd_tries;
     uint32_t target_bg, target_pal, queued_bg, queued_pal;
     uint32_t busy_row, queued_row, poll_which;
     uint32_t piece, file_crc, expected, crc, sent, have, reads, progress;
@@ -379,6 +380,7 @@ static void advance(void) {
 }
 
 static void fail(enum Note note) {
+    s.restoring = s.restore_wait = s.restore_tries = 0u;
     s.note = note;
     s.next = RETURN_MENU;
     advance();
@@ -445,7 +447,11 @@ static void consume_poll(const FxServiceReply *r) {
     enum Phase next = s.after_poll;
     s.poll_which ^= 1u;
     s.phase = next;
-    if (r->result != FX_OK || r->bytes != sizeof(FxZ63Menu2Event)) return;
+    if (r->result != FX_OK || r->bytes != sizeof(FxZ63Menu2Event)) {
+        if (next == POLL && s.restoring && s.restore_wait && --s.restore_wait == 0u)
+            choose(s.saved_bg, s.saved_pal, s.saved_bg ? 0u : 1u);
+        return;
+    }
     FxZ63Menu2Event ev;
     __builtin_memcpy(&ev, r->data, sizeof ev);
     if (ev.event != 1u || ev.reserved) return;
@@ -455,6 +461,7 @@ static void consume_poll(const FxServiceReply *r) {
     } else if (ev.handle == s.row_bg && ev.value < BG_OPTIONS) {
         nbg = ev.value; npal = s.active_pal; row = 0u;
     } else return;
+    s.restoring = s.restore_wait = s.restore_tries = 0u;
     if (next == POLL) choose(nbg, npal, row);
     else if (nbg != s.target_bg || npal != s.target_pal) {
         s.queued_bg = nbg;
@@ -482,6 +489,7 @@ static void consume_query(const FxServiceReply *r) {
                      info.look == PORT_THEME_LOOK_THEME && info.key == s.key;
     if (s.phase == VERIFY) {
         if (!valid || info.look != PORT_THEME_LOOK_THEME || info.key != s.expected) {
+            s.restoring = s.restore_wait = s.restore_tries = 0u;
             s.note = FAILED;
             s.next = DO_REVERT;
         } else {
@@ -491,8 +499,17 @@ static void consume_query(const FxServiceReply *r) {
             else s.bg_crc = 0u;
             s.key = s.expected;
             s.note = FINE;
-            s.next = SAVE_CHOICE;
+            s.next = s.restoring ? RETURN_MENU : SAVE_CHOICE;
+            s.restoring = s.restore_wait = s.restore_tries = 0u;
         }
+        advance();
+    } else if (s.restoring && r->result == FX_OK && r->bytes == sizeof info &&
+               info.abi == PORT_THEME_VERSION && info.bytes == sizeof info &&
+               info.why == PORT_THEME_WHY_OTHER && s.restore_tries < 8u) {
+        ++s.restore_tries;
+        s.restore_wait = 4u;
+        s.note = FINE;
+        s.next = RETURN_MENU;
         advance();
     } else if (!valid || (info.look != PORT_THEME_LOOK_STOCK && !ours)) {
         fail(NO_PORT);
@@ -556,8 +573,9 @@ static int consume(const FxServiceReply *r) {
         else show(POLL);
         break;
     case CFG_ROPEN:
-        if (ok && v) { s.cfg_file = v; s.phase = CFG_READ; }
-        else show(POLL);
+        if (ok && v) { s.cfg_file = v; s.cfg_rd_tries = 0u; s.phase = CFG_READ; }
+        else if (r->result != FX_EMPTY && ++s.cfg_rd_tries < 4u) s.phase = CFG_ROPEN;
+        else { s.cfg_rd_tries = 0u; show(POLL); }
         break;
     case CFG_READ: {
         uint32_t words[3];
@@ -572,7 +590,14 @@ static int consume(const FxServiceReply *r) {
     case CFG_RCLOSE:
         s.cfg_file = 0u;
         if (!ok) s.saved_bg = s.saved_pal = 0u;
-        show(POLL);
+        if (s.saved_bg || s.saved_pal) {
+            s.restoring = 1u;
+            s.restore_tries = 0u;
+            s.restore_wait = 0u;
+            choose(s.saved_bg, s.saved_pal, s.saved_bg ? 0u : 1u);
+        } else {
+            show(POLL);
+        }
         break;
     case CFG_WOPEN:
         if (ok && v) { s.cfg_file = v; s.phase = CFG_WRITE; }
@@ -590,7 +615,14 @@ static int consume(const FxServiceReply *r) {
         break;
     case THEME_BIND:
         if (ok && v) { s.theme = v; s.phase = QUERY; }
-        else fail(NO_PORT);
+        else if (s.restoring && (r->result == FX_INTERRUPTED || r->result == FX_BUSY) &&
+                 s.restore_tries < 8u) {
+            ++s.restore_tries;
+            s.restore_wait = 4u;
+            s.note = FINE;
+            s.next = RETURN_MENU;
+            advance();
+        } else fail(NO_PORT);
         break;
     case QUERY:
     case VERIFY:
@@ -654,8 +686,12 @@ static int consume(const FxServiceReply *r) {
     case COMMIT_TX:
         if (!ok) { fail(FAILED); break; }
         s.tx = 0u;
-        if (v || r->value[1]) { s.note = FAILED; s.next = DO_REVERT; advance(); }
-        else s.phase = VERIFY;
+        if (v || r->value[1]) {
+            s.restoring = s.restore_wait = s.restore_tries = 0u;
+            s.note = FAILED;
+            s.next = DO_REVERT;
+            advance();
+        } else s.phase = VERIFY;
         break;
     case ABORT_TX:
         if (!ok && r->result != FX_STALE) return 0;

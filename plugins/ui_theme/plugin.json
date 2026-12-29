@@ -7,5 +7,5 @@
   "native_stack_bytes": 32768,
   "user_stack_bytes": 8192,
   "extra_services": ["z63.file", "card.files"],
-  "summary": "Choose a global UI colour palette and optional SD-card menu background. Press OK to apply. Startup stays stock."
+  "summary": "Choose a global UI colour palette and optional SD-card menu background. Press OK to apply. Restores saved selection on boot."
 }

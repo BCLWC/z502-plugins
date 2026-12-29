@@ -1,0 +1,11 @@
+{
+  "id": "photofx",
+  "feature": "z502.photofx",
+  "version": "0.2.0",
+  "service": "camera.photo.finish",
+  "menu": "custom",
+  "native_stack_bytes": 32768,
+  "user_stack_bytes": 8192,
+  "extra_services": ["card.files"],
+  "summary": "White/Black Mist, Dual-Scale HDF, Color/B&W film grain, random light leak, RTC quartz date stamp, vignette and orientation-aware borders for finished photos."
+}

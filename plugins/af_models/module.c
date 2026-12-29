@@ -58,6 +58,7 @@ static struct {
     char apply_name[AF_MODELS_NAME_BYTES];
     char saved_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
     uint32_t boot_restore_mask, cfg_dirty, cfg_tries;
+    uint8_t boot_restore_tries[AF_MODELS_SLOTS];
     uint32_t list_dirty_mask, poll_status_needed;
     uint32_t scanned, apply_again, scan_skipped;
     uint64_t now, refresh_due, restore_due;
@@ -330,8 +331,16 @@ static void consume_cfg(const FxServiceReply *r) {
         st.cfg = (r->result == FX_OK && r->value[0]) ? r->value[0] : 0u;
         st.phase = st.cfg ? PH_CFG_RD_OPEN : PH_OPEN_SVC;
     } else if (st.phase == PH_CFG_RD_OPEN) {
-        if (r->result == FX_OK && r->value[0]) { st.cfg_file = r->value[0]; st.phase = PH_CFG_RD_READ; }
-        else st.phase = PH_OPEN_SVC;
+        if (r->result == FX_OK && r->value[0]) {
+            st.cfg_file = r->value[0];
+            st.cfg_tries = 0u;
+            st.phase = PH_CFG_RD_READ;
+        } else if (r->result != FX_EMPTY && ++st.cfg_tries < 4u) {
+            st.phase = PH_CFG_RD_OPEN;
+        } else {
+            st.cfg_tries = 0u;
+            st.phase = PH_OPEN_SVC;
+        }
     } else if (st.phase == PH_CFG_RD_READ) {
         if (r->result == FX_OK && afm_cfg_decode(r->data, r->bytes, st.saved_names)) {
             for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s)
@@ -379,6 +388,16 @@ static void consume_status(const FxServiceReply *r) {
                 afm_cfg_copy(st.saved_names[s], st.status.effective_name[s]);
                 st.cfg_dirty = 1u;
                 st.cfg_tries = 0u;
+            } else if (st.apply_from_boot &&
+                       (st.status.state[s] == AF_MODELS_NOT_READY ||
+                        (st.status.state[s] == AF_MODELS_FAILED &&
+                         (st.status.error[s] == AF_MODELS_ERR_NOT_READY ||
+                          st.status.error[s] == AF_MODELS_ERR_LOCK ||
+                          st.status.error[s] == AF_MODELS_ERR_BUSY))) &&
+                       st.boot_restore_tries[s] < 5u) {
+                ++st.boot_restore_tries[s];
+                st.boot_restore_mask |= 1u << s;
+                st.restore_due = st.now + AFM_REFRESH_MS;
             }
             st.apply_active = 0u;
             st.list_dirty_mask |= 1u << s;

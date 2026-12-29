@@ -29,7 +29,7 @@ static struct {
     uint32_t owner, generation, row, retries, stopping;
     uint32_t known, actual, reason, mode, inflight;
     uint32_t marks, keeps, restores, fills, rejects;
-    uint32_t refresh_due, cfg_dirty, cfg_tries, boot_want_on;
+    uint32_t refresh_due, cfg_dirty, cfg_tries, cfg_failed, boot_want_on;
 } state;
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t command,
@@ -103,9 +103,14 @@ static void consume_cfg(enum Action action, const FxServiceReply *reply) {
         state.phase = state.cfg ? PH_CFG_RD_OPEN : PH_OPEN_SERVICE;
     } else if (action == ACT_CFG_RD_OPEN) {
         if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_tries = 0u;
             state.cfg_file = reply->value[0];
             state.phase = PH_CFG_RD_READ;
+        } else if (reply->result != FX_EMPTY && state.cfg_tries < 4u) {
+            ++state.cfg_tries;
+            state.phase = PH_CFG_RD_OPEN;
         } else {
+            state.cfg_tries = 0u;
             state.phase = PH_OPEN_SERVICE;
         }
     } else if (action == ACT_CFG_RD_READ) {
@@ -122,16 +127,24 @@ static void consume_cfg(enum Action action, const FxServiceReply *reply) {
     } else if (action == ACT_CFG_WR_OPEN) {
         if (reply->result == FX_OK && reply->value[0]) {
             state.cfg_file = reply->value[0];
+            state.cfg_failed = 0u;
             state.phase = PH_CFG_WRITE;
         } else {
-            if (++state.cfg_tries >= 2u) state.cfg_dirty = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
             state.phase = PH_POLL;
         }
     } else if (action == ACT_CFG_WRITE) {
-        if (reply->result == FX_OK || ++state.cfg_tries >= 2u) state.cfg_dirty = 0u;
+        state.cfg_failed = (reply->result != FX_OK || reply->value[0] != Z502_CFG_BYTES) ? 1u : 0u;
         state.phase = PH_CFG_WR_CLOSE;
     } else {
         state.cfg_file = 0u;
+        if (state.cfg_failed || reply->result != FX_OK) {
+            state.cfg_failed = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+        } else {
+            state.cfg_dirty = 0u;
+            state.cfg_tries = 0u;
+        }
         state.phase = PH_POLL;
     }
 }

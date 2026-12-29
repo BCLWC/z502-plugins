@@ -67,6 +67,20 @@
       "source_dir": "plugins/grid"
     },
     {
+      "name": "gyro",
+      "id": "gyro",
+      "feature": "z502.gyro",
+      "version": "0.1.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.motion.gyro",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/gyro"
+    },
+    {
       "name": "h265_rate",
       "id": "h265rate",
       "feature": "z502.h265_rate",
@@ -152,6 +166,20 @@
       ],
       "default_state": "disabled",
       "source_dir": "plugins/orientation"
+    },
+    {
+      "name": "photofx",
+      "id": "photofx",
+      "feature": "z502.photofx",
+      "version": "0.2.0",
+      "menu": "custom",
+      "required_services": [
+        "z63.menu",
+        "camera.photo.finish",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/photofx"
     },
     {
       "name": "precapture",

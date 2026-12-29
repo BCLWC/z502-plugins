@@ -90,8 +90,12 @@ static int consume(const FxServiceReply *r)
     if (phase == CFG_RD_OPEN) {
         if (r->result == FX_OK && r->value[0]) {
             cfg_file = r->value[0];
+            cfg_tries = 0u;
             phase = CFG_RD_READ;
+        } else if (r->result != FX_EMPTY && ++cfg_tries < 4u) {
+            phase = CFG_RD_OPEN;
         } else {
+            cfg_tries = 0u;
             want_on = 0;
             restore_done(); /* absent or unreadable: keep the default */
         }

@@ -39,7 +39,7 @@ static struct {
     uint64_t menu, rate, cfg, cfg_file;
     uint32_t owner, generation, handle, retries, stopping;
     uint32_t selected, requested, revision;
-    uint32_t cfg_loaded, cfg_dirty, cfg_tries, restoring_boot;
+    uint32_t cfg_loaded, cfg_dirty, cfg_tries, cfg_failed, restoring_boot;
 } state;
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t op, const void *data, uint32_t bytes) {
@@ -204,8 +204,12 @@ static void consume_cfg(const FxServiceReply *r) {
     } else if (state.phase == CFG_RD_OPEN) {
         if (r->result == FX_OK && r->value[0]) {
             state.cfg_file = r->value[0];
+            state.cfg_tries = 0u;
             state.phase = CFG_RD_READ;
+        } else if (r->result != FX_EMPTY && ++state.cfg_tries < 4u) {
+            state.phase = CFG_RD_OPEN;
         } else {
+            state.cfg_tries = 0u;
             state.cfg_loaded = 1u;
             state.phase = POLL;
         }
@@ -230,17 +234,24 @@ static void consume_cfg(const FxServiceReply *r) {
     } else if (state.phase == CFG_WR_OPEN) {
         if (r->result == FX_OK && r->value[0]) {
             state.cfg_file = r->value[0];
+            state.cfg_failed = 0u;
             state.phase = CFG_WRITE;
         } else {
-            if (++state.cfg_tries >= 2u) state.cfg_dirty = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
             state.phase = POLL;
         }
     } else if (state.phase == CFG_WRITE) {
-        if (r->result != FX_OK && ++state.cfg_tries >= 2u) state.cfg_dirty = 0u;
-        else if (r->result == FX_OK) state.cfg_dirty = 0u;
+        state.cfg_failed = (r->result != FX_OK || r->value[0] != Z502_CFG_BYTES) ? 1u : 0u;
         state.phase = CFG_WR_CLOSE;
     } else {
         state.cfg_file = 0u;
+        if (state.cfg_failed || r->result != FX_OK) {
+            state.cfg_failed = 0u;
+            if (++state.cfg_tries >= 3u) { state.cfg_dirty = 0u; state.cfg_tries = 0u; }
+        } else {
+            state.cfg_dirty = 0u;
+            state.cfg_tries = 0u;
+        }
         state.phase = POLL;
     }
 }
@@ -278,7 +289,13 @@ static int consume(const FxServiceReply *reply) {
         if (ev.handle != state.handle || ev.event != 1u || ev.reserved || ev.value >= CHOICES) return 0;
         state.notice = NORMAL;
         state.requested = ev.value;
-        if (!ev.value) state.phase = state.rate ? CLEAR_RATE : UPDATE_LIST;
+        if (!ev.value) {
+            if (state.rate) state.phase = CLEAR_RATE;
+            else {
+                if (state.cfg) { state.cfg_dirty = 1u; state.cfg_tries = 0u; }
+                state.phase = UPDATE_LIST;
+            }
+        }
         else if (ev.value == state.selected) state.phase = UPDATE_LIST;
         else state.phase = state.rate ? READ_RATE : OPEN_RATE;
         break;

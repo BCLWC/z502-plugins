@@ -25,6 +25,7 @@ static struct {
     uint32_t colour_batches, accent_count, chrome_count;
     int unsupported, no_colours, unavailable, missing, bad_ack, bad_commit, partial, mismatch, bad_close;
     int write_failed, write_close_failed, read_close_failed, writing, bad_colours;
+    uint32_t cfg_open_io_fails, query_not_ready;
     FxZ63Menu2ListChunk list_pal, list_bg;
 } m;
 
@@ -126,6 +127,7 @@ static void cfg_mock(uint32_t op, const FxServiceRequest *q, FxServiceReply *r) 
         assert(!m.cfg_handle && m.pal_ready && m.bg_ready && !strcmp(file.name, "UITHEME.CFG"));
         assert(file.mode == FX_FILE_READ_ONLY || file.mode == FX_FILE_WRITE_TRUNCATE);
         m.writing = file.mode == FX_FILE_WRITE_TRUNCATE;
+        if (!m.writing && m.cfg_open_io_fails) { --m.cfg_open_io_fails; r->result = FX_IO; return; }
         if (!m.writing && !m.len) { r->result = FX_EMPTY; return; }
         m.cfg_handle = 1u;
         r->value[0] = FD;
@@ -207,7 +209,8 @@ static void theme_mock(uint32_t op, const FxServiceRequest *q, FxServiceReply *r
             .colours = 555u, .gradient_colours = 48u,
             .look = m.live ? PORT_THEME_LOOK_THEME : PORT_THEME_LOOK_STOCK,
             .parts = parts,
-            .piece_max = m.max_piece, .key = m.live
+            .piece_max = m.max_piece, .key = m.live,
+            .why = m.query_not_ready ? (--m.query_not_ready, PORT_THEME_WHY_OTHER) : PORT_THEME_WHY_NONE
         };
         if (m.mismatch && m.live) ++info.key;
         GIVE(info);
@@ -314,7 +317,7 @@ static void drive_row(uint32_t row, uint32_t choice) {
     m.choice = choice;
     for (uint32_t i = 0u; i < 6000u; ++i) {
         step();
-        if (s.phase == POLL && s.after_poll == POLL && m.choice == NO_EVENT && ex.reply.result == FX_EMPTY) {
+        if (s.phase == POLL && s.after_poll == POLL && !s.restoring && m.choice == NO_EVENT && ex.reply.result == FX_EMPTY) {
             assert(!m.cfg_handle && !m.src_handle && !m.receiving && !s.tx);
             assert(!s.files && !s.file && (!s.theme == (!s.active_bg && !s.active_pal)));
             assert(m.live == s.key && (!(s.active_bg || s.active_pal) == !s.key));
@@ -346,19 +349,32 @@ static void test_start(void) {
     drive(0u);
     assert(!s.active_bg && !s.active_pal && !m.service_opens && !m.reads && !m.writes);
     shutdown_plugin();
+    synthetic(5u);
     for (uint32_t i = 0u; i < 7u; ++i) {
         init();
         z502_cfg_encode(m.record, CFG_NAME, i == 2u ? 9u : 2u, 42u, i == 3u ? 9u : 4u);
         if (i == 1u) m.record[17] ^= 32u;
         m.len = i == 4u ? 31u : i == 5u ? 33u : 32u;
         m.read_close_failed = (i == 6u);
-        drive(NO_EVENT);
-        assert(!m.service_opens && !m.reads && !m.writes && !s.active_bg && !s.active_pal);
-        assert(s.saved_bg == (i ? 0u : 2u) && s.saved_pal == (i ? 0u : 4u));
         if (!i) {
-            assert(m.list_bg.labels[2][0] == '+' && m.list_pal.labels[4][0] == '+');
+            /* Also exercise transient PrFILE2 FX_IO on CFG_ROPEN and early-boot WHY_OTHER retry. */
+            m.cfg_open_io_fails = 2u;
+            m.query_not_ready = 2u;
+        }
+        drive(NO_EVENT);
+        assert(!m.writes);
+        if (!i) {
+            assert(m.service_opens == 3u && m.commits == 1u);
+            assert(s.active_bg == 2u && s.active_pal == 4u);
+            assert(s.saved_bg == 2u && s.saved_pal == 4u);
+            assert(m.list_bg.labels[2][0] == '*' && m.list_pal.labels[4][0] == '*');
             drive(0u);
-            assert(!s.saved_bg && !s.saved_pal && m.writes == 1u);
+            assert(!s.active_bg && s.active_pal == 4u && !s.saved_bg && s.saved_pal == 4u && m.writes == 1u);
+            drive_row(ROW_PAL, 0u);
+            assert(!s.active_bg && !s.active_pal && !s.saved_bg && !s.saved_pal && m.writes == 2u);
+        } else {
+            assert(!m.service_opens && !m.reads && !s.active_bg && !s.active_pal);
+            assert(!s.saved_bg && !s.saved_pal);
         }
         shutdown_plugin();
     }

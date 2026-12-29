@@ -1,0 +1,1 @@
+{"id":"gyro","feature":"z502.gyro","version":"0.1.0","service":"camera.motion.gyro","menu":"custom","extra_services":["card.files"]}

@@ -188,9 +188,13 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     }
     if (state.phase == CFG_RD_OPEN) {
         if (reply->result == FX_OK && reply->value[0]) {
+            state.cfg_tries = 0u;
             state.cfg_file = reply->value[0];
             state.phase = CFG_RD_READ;
+        } else if (reply->result != FX_EMPTY && state.cfg_tries < 4u) {
+            ++state.cfg_tries;
         } else {
+            state.cfg_tries = 0u;
             state.want = 0u;
             restore_done(); /* absent or unreadable: keep the default */
         }
