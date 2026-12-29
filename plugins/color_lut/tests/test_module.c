@@ -550,9 +550,9 @@ static void start(void) {
     waiting = 0;
     api = (FxServiceModule){.base = {.bytes = sizeof(api), .abi = FX_ABI}, .service_abi = FX_SERVICE_ABI,
                             .owner = 3, .generation = 4, .exchange = &ex, .event = FX_EVENT_TICK, .capabilities = FX_SDK_SIMD};
+    s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
     assert(!run() && menu_bound && registered == ROWS && shown_rows == 1 && !strcmp(shown[0], "* Off"));
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
-    s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
     s.fast = s.live = 0;        /* the exact mode without live view, but after usual() */
     s.live_set = 1;
     s.made = NEVER;             /* recipes are made ready only in ready_before() and on the third row */
@@ -963,7 +963,7 @@ static unsigned count_of(const char *what) {
     return n;
 }
 static unsigned entries(void) { assert(count_of("\xef\xbb\xbfphoto,start_ms") == count_of("photo,start_ms")); return count_of("\n") - count_of("photo,start_ms"); }
-/* the list is there soon after the start, and nothing is in use */
+/* the list is there right after the start, and nothing is in use */
 static void by_itself(void) {
     static const char list[] = "[One]\nshadow=1\n[Dark]\nshadow=4\n";
     start();
@@ -971,9 +971,7 @@ static void by_itself(void) {
     imenu_no = FX_OK;
     s.no_row = 0;
     s.begun = 0; s.started = api.time_ms;
-    rest(START_MS - 200);
-    assert(!opens && shown_rows == 1);
-    rest(400);
+    rest(200);
     assert(opens == 1 && shown_rows == 3 && !commits && !lut_bound && !files_bound);
     expect(0, "* Off");
     expect(1, "  One");
@@ -989,10 +987,11 @@ static void by_itself(void) {
     put_file("RECIPES.TXT", list);
     s.begun = 0; s.started = api.time_ms;
     fail(OP_OPEN, FX_IO, 1);
-    rest(START_MS + 200);
+    rest(200);
     expect(0, "* Off (card error)");
+    rest(START_MS - 400);
     assert(opens == 1);
-    rest(START_MS + 200);
+    rest(600);
     assert(opens == 2 && shown_rows == 3);
     expect(0, "* Off");
     start();
@@ -1005,7 +1004,7 @@ static void by_itself(void) {
     pick(1);
     assert(shown_rows == 3);
 
-    /* a list that is wrong stays wrong; the user was faster: not a second time */
+    /* a list that is wrong stays wrong; the user asks for it at the same time: after that not by itself */
     start();
     put_file("RECIPES.TXT", "[One]\nwhat=1\n");
     s.begun = 0; s.started = api.time_ms;
@@ -1016,9 +1015,10 @@ static void by_itself(void) {
     s.begun = 0; s.started = api.time_ms;
     pick(1);
     pick(2);
-    const uint32_t had = commits;
+    const uint32_t had = commits, had_opens = opens;
+    assert(had_opens <= 2u);
     rest(30000);
-    assert(opens == 1 && commits == had && use_bytes);
+    assert(opens == had_opens && commits == had && use_bytes);
     imenu_no = FX_ARGUMENT;
     while (files_on_card) { free(card[--files_on_card].data); card[files_on_card].data = 0; }     /* the others begin without */
 }
@@ -1388,7 +1388,6 @@ static void settings(void) {
     expect(DARK, "* Dark");
     /* the user is faster than the start */
     power();
-    press(1);
     while (!s.recipes.count) assert(!step());
     set_to(FILTER, ONE_);
     while (s.old_list) assert(!step());
@@ -1396,6 +1395,32 @@ static void settings(void) {
     assert(!run());
     rest(8000);
     expect(BOTH, "* Both");
+    /* photos have the filter soon, with the pauses that the menu makes; and the user is still heard meanwhile */
+    idle_ms = 125;
+    for (uint32_t at = 0; at < 4; ++at) {
+        power();
+        const uint64_t from = api.time_ms;
+        unsigned paused = 0;
+        while (!s.recalled) assert(!step());
+        assert(api.time_ms - from < 600u && s.want == BOTH);
+        if (at == 1) { while (s.phase != FIT) assert(!step()); set_to(FILTER, ONE_); }
+        if (at == 2) { while (s.phase != FIT) assert(!step()); set_to(MODE, 0); }
+        if (at == 3) { while (s.phase != READ) assert(!step()); set_to(FILTER, 0); }
+        const uint64_t asked = api.time_ms;
+        while (at == 3 ? s.job != IDLE || s.want != NONE || event_count : s.active != (at == 1 ? ONE_ : BOTH)) {
+            const uint64_t before = api.time_ms;
+            assert(!step());
+            paused += api.time_ms - before >= idle_ms;
+        }
+        if (!at || at == 2) assert(paused <= (api.time_ms - asked) / RECALL_LOOK_MS + 3u);
+        if (at != 3) assert(imenu.total == 4 && s.row_shown);     /* the third row is there before the filter */
+        if (at == 3) assert(api.time_ms - asked < RECALL_LOOK_MS + 1000u && !s.active);
+        assert(!s.recalled);
+        rest(8000);
+        assert(s.active == (at == 1 ? ONE_ : at == 3 ? 0u : BOTH) && !s.recalled);
+        if (at) { if (at == 2) turn(MODE, 1); pick(BOTH); rest(3000); }
+    }
+    idle_ms = 5;
     power();
     set_to(STRENGTH, 0);
     rest(8000);

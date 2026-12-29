@@ -26,11 +26,13 @@ enum { SETTLE_MS = 500 };                   /* settings are written this long af
 enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, MODE_AT = 2u, MODES = 3u, HAS_BUTTON = 16u, WEAKER_AT = 8u };     /* the first word of the settings */
 enum { ON_NEUTRAL = 2u };                   /* flag of BEGIN, COLOR_LUT_NEUTRAL in newer SDKs. An older Port refuses it, and it is left out */
 enum { FOR_BUTTON = 4u };                  /* operation of the row, FX_IMENU_ROW_BUTTON in newer SDKs, with a word: 1 or 0. An older Port refuses it */
-enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
+/* The recipe list is read by itself right after the start, and again after a while if the card was not ready. The filter of
+ * last time follows: photos have it only then, so the menu, where nobody is yet, is asked less often meanwhile. */
+enum { START_MS = 2000, START_TRIES = 4, RECALL_LOOK_MS = 750 };
 /* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
  * beside the one in use first: then a choice needs neither the card nor the computation. READY_NEAR: how long it goes on
  * without a pause after the user was on the third row. */
-enum { READY_START_MS = 8000, READY_PAUSE_MS = 400, READY_LOOK_MS = 300, READY_FIT_LOOK_MS = 1500, READY_NEAR_MS = 5000 };
+enum { READY_START_MS = 10000, READY_PAUSE_MS = 400, READY_LOOK_MS = 300, READY_FIT_LOOK_MS = 1500, READY_NEAR_MS = 5000 };
 enum Ready { NOT_READY_YET, IS_READY, CANNOT };
 #define ALREADY_THERE 0x80000002u           /* the camera's answer when a new file has the name of an old one */
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
@@ -102,6 +104,7 @@ static struct {
     enum LogView log_view, wrong;           /* why it is off; what went wrong while saving */
     uint64_t started;                       /* ms: the start, then the last time that the list was read by itself */
     uint32_t begun;                         /* how often that was */
+    uint32_t recalled;                      /* the filter of last time is being loaded, and the user has not chosen anything */
     uint32_t save_tries, no_card, mark;     /* mark: begin with the UTF-8 mark */
     uint32_t saves;                         /* the number of the last log file that is known */
     uint64_t imenu, rowed;                  /* the row of the i menu, and ms: its last answer */
@@ -416,7 +419,7 @@ static void row_answer(const FxServiceReply *reply) {
     if (reply->bytes != sizeof(a)) { s.no_row = 1u; s.rowing = ROW_CLOSE; return; }
     copy(&a, reply->data, sizeof(a));
     if (a.flags & FX_IMENU_ROW_FOCUS) s.on_row = s.now;
-    if (a.flags & FX_IMENU_ROW_CHOSEN && a.item < row_items()) s.want = a.item;
+    if (a.flags & FX_IMENU_ROW_CHOSEN && a.item < row_items()) { s.want = a.item; s.recalled = 0; }
     else if (a.flags & FX_IMENU_ROW_ENTERED && !s.recipes.count && s.want == NONE) s.want = CHOICE + LOAD;
 }
 
@@ -486,7 +489,7 @@ static void settings_read(const uint8_t *data, uint32_t bytes) {
 /* The new list is there: the filter of last time, unless the user was faster */
 static void recall(void) {
     for (uint32_t i = 0; s.remember && s.last && s.want == NONE && i < s.recipes.count; ++i)
-        if (name_hash(s.recipes.item[i].name) == s.last) s.want = i + 1u;
+        if (name_hash(s.recipes.item[i].name) == s.last) { s.want = i + 1u; s.recalled = 1u; }
 }
 
 /* Not while photos are taken: the card is theirs. */
@@ -604,6 +607,7 @@ static void give_up(enum Note note, uint32_t number) {
     if (s.job == SHOWING && note != SWITCHED_OFF) { not_shown(VIEW_FAILED); return; }
     s.note = note;
     s.number = number;
+    s.recalled = 0;
     if (s.job == RECIPE) s.failed = s.chosen;
     if (s.job == TEXT) {
         s.recipes.count = 0;
@@ -743,7 +747,7 @@ static void choose(uint32_t row) {
 /* The list without being asked for it, so that the menu and the third row have it from the beginning. Nothing is put
  * into use. A card that is not ready yet gets another try; after the user has loaded a list this has no more to do. */
 static int load_at_start(void) {
-    if (s.begun >= START_TRIES || s.lists != s.begun || s.now - s.started < START_MS) return 0;
+    if (s.begun >= START_TRIES || s.lists != s.begun || (s.begun && s.now - s.started < START_MS)) return 0;
     if (s.begun && s.note != NO_LIST && s.note != CARD && s.note != BUSY && s.note != FAILED) return 0;
     s.started = s.now;
     ++s.begun;
@@ -1048,6 +1052,7 @@ static int chosen(const FxServiceReply *reply) {
     const uint32_t row = asked_rows[s.polled];
     if (event.handle != s.row[row] || event.event != 1u || event.reserved) return 0;
     s.menu_has[row].value = event.value;            /* the menu has set it already */
+    s.recalled = 0;
     if (row == FILTER && s.old_list) s.ignored = 1u;
     else if (row == FILTER) s.want = event.value < CHOICE ? event.value : CHOICE;
     else {
@@ -1059,7 +1064,7 @@ static int chosen(const FxServiceReply *reply) {
 
 /* 1: the next row has to be asked. All choices in one row are taken first, only the last of them counts. */
 static int ask_next(void) {
-    if (s.want == NONE && (!s.looking || s.polled < ALWAYS) && ++s.polled < ASKED) {
+    if (s.want == NONE && !(s.looking && s.recalled) && (!s.looking || s.polled < ALWAYS) && ++s.polled < ASKED) {
         if (s.looking && s.polled == ALWAYS) s.polled = ALWAYS + s.turn++ % (ASKED - ALWAYS);
         return 1;
     }
@@ -1073,7 +1078,7 @@ static int look(const FxServiceReply *reply) {
     if (reply->result == FX_OK) return chosen(reply);       /* there may be more */
     if (reply->result != FX_EMPTY && reply->result != FX_BUSY) return 0;
     if (ask_next()) return 1;
-    if (s.want == NONE && s.row_shown && row_next()) return 1;
+    if (s.want == NONE && (s.row_shown || s.recalled) && row_next()) return 1;       /* right after the start it has none yet */
     looked();
     return 1;
 }
@@ -1296,6 +1301,7 @@ static int consume(const FxServiceReply *reply) {
             s.near_turn = 0;
             if (on_the_row() && (keep_next() || (row_current() && make_next()))) return 1;       /* the choice first: all the others take seconds */
         }
+        if (!s.begun && s.want == NONE && load_at_start()) s.want = CHOICE + LOAD;      /* not after a whole round */
         if (ask_next()) {
             /* a round takes seconds, and the camera keeps no more than one or two of C30 */
             if (s.log && s.service && s.want == NONE && s.now - s.asked >= LOG_MS) { s.job = LOGGING; s.phase = LOG; }
@@ -1416,6 +1422,7 @@ static int consume(const FxServiceReply *reply) {
         if (s.phase == COMMIT) {
             if (s.status.active_crc32 != s.crc || s.status.active_grid != grid()) return 0;
             s.active = s.chosen;
+            s.recalled = 0;
             if (s.graded) s.previewed = 0;          /* live view has that of the photos */
             else if (s.previewed && s.previewed != s.active) s.previewed = FOREIGN;
             if (s.last != name_hash(s.recipes.item[s.active - 1u].name)) {
@@ -1506,7 +1513,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
             else { s.made = s.now; s.job = IDLE; s.phase = POLL; }
         }
     }
-    if ((s.job == RECIPE || s.job == SHOWING) && (s.phase == READ || s.phase == FIT || s.phase == CHUNK) && s.now - s.looked >= LOOK_MS) s.looking = 1u;
+    if ((s.job == RECIPE || s.job == SHOWING) && (s.phase == READ || s.phase == FIT || s.phase == CHUNK) && s.now - s.looked >= (s.recalled ? RECALL_LOOK_MS : LOOK_MS)) s.looking = 1u;
     /* An answer without news costs a pause, so the menu is asked now and then. The row always has one, and lets the next
      * call come at once: that is also what the computation needs while the camera's service is not open. */
     const int alone = s.phase == FIT && !s.service;
