@@ -165,7 +165,8 @@ static uint32_t answer_imenu(FxServiceReply *a) {
         if (!v.offset) imenu.part = 0;
         assert(v.offset == imenu.part && v.offset + v.count <= v.total);
         for (uint32_t i = 0; i < v.count; ++i) {
-            const size_t n = strnlen(v.name[i], FX_IMENU_ROW_NAME);
+            const char *end = memchr(v.name[i], 0, FX_IMENU_ROW_NAME);
+            const size_t n = end ? (size_t)(end - v.name[i]) : FX_IMENU_ROW_NAME;
             assert(n && n < FX_IMENU_ROW_NAME);
             for (size_t k = 0; k < n; ++k) assert(v.name[i][k] >= 0x20 && v.name[i][k] < 0x7f);
             memcpy(imenu.name[v.offset + i], v.name[i], FX_IMENU_ROW_NAME);
