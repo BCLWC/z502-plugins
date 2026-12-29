@@ -898,6 +898,18 @@ static void finish_dir_scan(void) {
     }
 }
 
+static void finish_srv_load(void) {
+    if (!state.restoring && state.cfg) {
+        state.cfg_dirty = 1u;
+        state.cfg_tries = 0u;
+    }
+    state.want = state.load_target;
+    state.active = state.load_target;
+    state.failed = FAIL_NONE;
+    if (!state.restore_silent) state.restoring = 0u;
+    begin_list_update();
+}
+
 static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
@@ -1211,19 +1223,15 @@ static int consume(const FxServiceReply *reply) {
             load_failed(FAIL_SERVICE);
             return 1;
         }
-        state.phase = PH_SRV_PREVIEW;
+        if (state.restoring) {
+            finish_srv_load();
+        } else {
+            state.phase = PH_SRV_PREVIEW;
+        }
         return 1;
     }
     case PH_SRV_PREVIEW:
-        if (!state.restoring && state.cfg) {
-            state.cfg_dirty = 1u;
-            state.cfg_tries = 0u;
-        }
-        state.want = state.load_target;
-        state.active = state.load_target;
-        state.failed = FAIL_NONE;
-        if (!state.restore_silent) state.restoring = 0u;
-        begin_list_update();
+        finish_srv_load();
         return 1;
     case PH_SRV_CLEAR:
         if (state.service && !state.silent_sound) state.phase = PH_SRV_CLOSE;
@@ -1289,15 +1297,16 @@ static int consume(const FxServiceReply *reply) {
             silent_failed_finish();
             return 1;
         }
+        const uint32_t was_restoring = state.restoring;
         state.silent_sound = state.silent_candidate;
         state.silent_kept = 0u;
-        if (!state.restoring && state.cfg) {
+        if (!was_restoring && state.cfg) {
             state.cfg_dirty = 1u;
             state.cfg_tries = 0u;
         }
         state.restoring = 0u;
         if (state.silent_sound) {
-            state.phase = PH_SILENT_PREVIEW;
+            state.phase = was_restoring ? PH_UPDATE_SILENT : PH_SILENT_PREVIEW;
         } else if (!state.active && state.service) {
             state.close_for_silent = 1u;
             state.phase = PH_SRV_CLOSE;
