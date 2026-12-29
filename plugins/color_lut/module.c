@@ -18,6 +18,11 @@ enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS 
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
 enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
+/* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
+ * beside the one in use first: then a choice needs neither the card nor the computation. READY_NEAR: how long it goes on
+ * without a pause after the user was on the third row. */
+enum { READY_START_MS = 8000, READY_PAUSE_MS = 400, READY_LOOK_MS = 300, READY_FIT_LOOK_MS = 1500, READY_NEAR_MS = 5000 };
+enum Ready { NOT_READY_YET, IS_READY, CANNOT };
 #define ALREADY_THERE 0x80000002u           /* the camera's answer when a new file has the name of an old one */
 typedef uint16_t Text[FX_Z63_MENU2_LIST_LABEL_UTF16];
 _Static_assert((int)RECIPE_NAME + 2 <= (int)FX_Z63_MENU2_LIST_LABEL_UTF16, "marker and name fit the label");
@@ -35,7 +40,7 @@ enum { NOT_AS_SHOWN = 2 };
 enum Phase { MENU, REGISTER, LIST, SHOW, POLL, FILES, OPEN, READ, CLOSE, FILES_DONE,
              SERVICE, FIT, BEGIN, CHUNK, COMMIT, LIVE, QUERY, SERVICE_DONE, RESTORE,
              LOG, SAVE_BIND, SAVE_OPEN, SAVE_WRITE, SAVE_CLOSE, SAVE_DONE };
-enum Job { IDLE, TEXT, RECIPE, WATCH, LOGGING };
+enum Job { IDLE, TEXT, RECIPE, WATCH, LOGGING, MAKING };       /* MAKING: a recipe ready for later */
 enum View { VIEW_FINE, VIEW_BUSY, VIEW_MEMORY, VIEW_MISSING, VIEW_SLOW, VIEW_FAILED, VIEW_ENDING };
 enum LogView { LOG_FINE, LOG_GONE, LOG_MISSING, LOG_FAILED, LOG_CARD, LOG_FULL };
 enum Rowing { NOT_ROWING, ROW_BIND, ROW_LIST, ROW_ASK, ROW_CLOSE };
@@ -78,6 +83,7 @@ static struct {
     uint64_t imenu, rowed;                  /* the row of the i menu, and ms: its last answer */
     enum Rowing rowing;                     /* this request is one for the row. phase and job stay as they are */
     uint32_t no_row, row_shown, row_at, row_turn;
+    uint32_t near_turn;                     /* the row has just had its turn while the user is on it */
     uint32_t lists, row_lists;              /* the number of the recipe list, and of the one in the i menu */
     enum Note row_note;                     /* what it says about "Off" */
     uint32_t row_number;
@@ -91,6 +97,10 @@ static struct {
     ColorLutChunk chunk;
     GradeFit fit;
     LutRaw cube[2];
+    uint32_t making;                        /* recipe + 1 */
+    uint64_t made, on_row;                  /* ms: the last time that one was made ready, and that the user was on the third row */
+    uint8_t ready[RECIPE_MAX];              /* enum Ready */
+    ColorLutGrade grade[RECIPE_MAX];
 } s;
 
 static void copy(void *to, const void *from, size_t n) {
@@ -283,6 +293,7 @@ static void row_name(uint32_t i, char *to) {
     for (n = 0; n < FX_IMENU_ROW_NAME; ++n) to[n] = n < FX_Z63_MENU2_LIST_LABEL_UTF16 ? (char)t[n] : 0;
 }
 
+static int on_the_row(void) { return s.on_row && s.now - s.on_row < READY_NEAR_MS; }
 static uint32_t row_active(void) { return s.job == RECIPE ? s.chosen : s.active; }
 
 /* What the row needs now. 0: nothing */
@@ -349,13 +360,17 @@ static void row_answer(const FxServiceReply *reply) {
     FxImenuRowReply a;
     if (reply->bytes != sizeof(a)) { s.no_row = 1u; s.rowing = ROW_CLOSE; return; }
     copy(&a, reply->data, sizeof(a));
+    if (a.flags & FX_IMENU_ROW_FOCUS) s.on_row = s.now;
     if (a.flags & FX_IMENU_ROW_CHOSEN && a.item < row_items()) s.want = a.item;
     else if (a.flags & FX_IMENU_ROW_ENTERED && !s.recipes.count && s.want == NONE) s.want = CHOICE + LOAD;
 }
 
 /* ---- what comes next ---- */
+static uint32_t recipe_at(void) { return (s.job == MAKING ? s.making : s.chosen) - 1u; }
+static int is_ready(void) { return fast() && s.ready[recipe_at()] == IS_READY; }
+
 static const char *file_of(uint32_t which) {
-    const Recipe *q = &s.recipes.item[s.chosen - 1u];
+    const Recipe *q = &s.recipes.item[recipe_at()];
     return q->strength[which] ? q->file[which] : "";
 }
 
@@ -382,8 +397,9 @@ static void next(void) {
     s.tries = 0;
     /* a new list starts with the camera's own colours */
     if (s.job == TEXT && s.service) s.phase = SERVICE_DONE;
-    else if (s.job == TEXT || (s.job == RECIPE && missing())) s.phase = s.files ? OPEN : FILES;
+    else if (s.job == TEXT || ((s.job == RECIPE || s.job == MAKING) && !is_ready() && missing())) s.phase = s.files ? OPEN : FILES;
     else if (s.files) s.phase = FILES_DONE;
+    else if (s.job == MAKING) s.phase = BEGIN;          /* prepare() goes on from there */
     else if (s.job == RECIPE) s.phase = s.service ? BEGIN : SERVICE;
     /* Closing makes the camera use its own colours and gives back all memory. It also ends the log. */
     else if (s.service && !s.active && !s.log && !s.logging) s.phase = SERVICE_DONE;
@@ -395,6 +411,13 @@ static void next(void) {
 
 /* The recipe in use stays in use: the camera changes tables only when a new one is complete. */
 static void give_up(enum Note note, uint32_t number) {
+    if (s.job == MAKING) {                  /* nobody has asked for it. Chosen, it says what is wrong */
+        s.ready[recipe_at()] = CANNOT;
+        s.job = IDLE;
+        s.file = 0;
+        s.phase = s.files ? FILES_DONE : POLL;
+        return;
+    }
     s.note = note;
     s.number = number;
     if (s.job == RECIPE) s.failed = s.chosen;
@@ -475,8 +498,9 @@ static void choose(uint32_t row) {
         s.old_list = 1u;
         s.active = s.cube[0].grid = s.cube[1].grid = 0;
         s.status_known = 0;
+        for (uint32_t i = 0; i < RECIPE_MAX; ++i) s.ready[i] = NOT_READY_YET;
     }
-    if (s.job == RECIPE) show_list();           /* show the mark first */
+    if (s.job == RECIPE && !is_ready()) show_list();        /* show the mark first */
     else next();
 }
 
@@ -488,6 +512,24 @@ static int load_at_start(void) {
     s.started = s.now;
     ++s.begun;
     return 1;
+}
+
+/* Another recipe to make ready, now that there is nothing else to do. 0: none */
+static int prepare(void);
+static int make_next(void) {
+    const int near = on_the_row();
+    const uint32_t n = rows();
+    if (!fast() || s.old_list || (!near && (s.now < s.started + READY_START_MS || s.now < s.made + READY_PAUSE_MS))) return 0;
+    for (uint32_t i = 0; i < 2u * n; ++i) {     /* in use, one after, one before, two after ... */
+        const uint32_t far = (i + 1u) / 2u % n, at = (i & 1u ? s.active + far : s.active + n - far) % n;
+        if (!at || s.ready[at - 1u] != NOT_READY_YET) continue;
+        s.making = at;
+        s.job = MAKING;
+        next();
+        if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);       /* it needs no file */
+        return 1;
+    }
+    return 0;
 }
 
 /* ---- table ---- */
@@ -510,7 +552,7 @@ static void next_chunk(void) {
     if (n > COLOR_LUT_CHUNK_MAX) n = COLOR_LUT_CHUNK_MAX;
     s.chunk.offset = s.sent;
     s.chunk.bytes = n;
-    if (s.graded) copy(s.chunk.data, (const uint8_t *)&s.fit.best + s.sent, n);
+    if (s.graded) copy(s.chunk.data, (const uint8_t *)&s.grade[s.chosen - 1u] + s.sent, n);
     else lut_bake_nodes(&s.bake, s.sent / COLOR_LUT_NODE_BYTES, n / COLOR_LUT_NODE_BYTES, s.chunk.data);
     s.crc = crc32(s.crc, s.chunk.data, n);
     s.sent += n;
@@ -518,7 +560,7 @@ static void next_chunk(void) {
 }
 
 static int prepare(void) {
-    const Recipe *q = &s.recipes.item[s.chosen - 1u];
+    const Recipe *q = &s.recipes.item[recipe_at()];
     const uint32_t base = slot_of(file_of(0)), style = slot_of(file_of(1));
     const LutRecipe r = {
         .base = base != NONE ? &s.cube[base] : 0, .style = style != NONE ? &s.cube[style] : 0,
@@ -528,6 +570,7 @@ static int prepare(void) {
     };
     s.sent = s.crc = 0;
     s.graded = fast() ? 1u : 0u;
+    if (is_ready()) return s.job == RECIPE;
     if (lut_bake_begin(&s.bake, &r) != LUT_OK) return 0;
     if (s.graded) {
         s.fitting = 0;
@@ -665,7 +708,8 @@ static void error(uint32_t result) {
     else if (s.phase == BEGIN && s.graded && (result == FX_CAPABILITY || result == FX_STATE || result == FX_ARGUMENT)) {
         s.no_hardware = 1u;
         live_as_usual();
-        if (!prepare()) give_up(FAILED, 0u);
+        next();                     /* the cubes may not be there: only the settings were kept */
+        if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);
         return;
     }
     else if (s.phase == LIVE) {     /* only the preview: the recipe is in use for photos */
@@ -762,6 +806,21 @@ static int look(const FxServiceReply *reply) {
 static void looked(void) {
     s.looking = 0;
     s.looked = s.now;
+    if (s.job == MAKING) {
+        if (s.want == NONE || s.want == CHOICE + LOG_ROW) return;
+        if (s.want == s.making) {               /* just this one: go on, now for the user */
+            s.job = RECIPE;
+            s.chosen = s.want;
+            s.want = NONE;
+            s.note = FINE;
+            s.failed = s.reopened = s.interrupted = 0;
+            return;
+        }
+        s.job = IDLE;
+        s.file = 0;
+        s.phase = s.files ? FILES_DONE : POLL;
+        return;
+    }
     if (s.want == s.chosen) s.want = NONE;
     else if (s.want == CHOICE + LIVE_VIEW) {      /* takes effect after COMMIT */
         s.want = NONE;
@@ -925,7 +984,7 @@ static int log_answer(const FxServiceReply *reply) {
 static int consume(const FxServiceReply *reply) {
     if (s.rowing) {
         row_answer(reply);
-        if (!s.rowing && s.looking) looked();
+        if (!s.rowing && (s.looking || (s.job == MAKING && s.want != NONE))) looked();
         return 1;
     }
     if (s.looking) return look(reply);
@@ -942,14 +1001,28 @@ static int consume(const FxServiceReply *reply) {
             /* the menu has moved its own mark to the choice that was ignored */
             if (s.ignored) { s.ignored = 0; show_list(); return 1; }
         }
+        /* each answer without news costs a pause: the row where the user is does not wait for all the others */
+        if (s.want == NONE && s.row_shown && on_the_row()) {
+            if (!s.near_turn && row_next()) { s.near_turn = 1u; return 1; }     /* and what may be chosen next is made between its questions */
+            s.near_turn = 0;
+            if (make_next()) return 1;
+        }
         if (ask_next()) return 1;
         if (s.want == NONE && load_at_start()) s.want = CHOICE + LOAD;
         /* only the last of several quick choices counts */
-        if (s.want != NONE) { const uint32_t row = s.want; s.want = NONE; choose(row); }
+        if (s.want != NONE) {
+            const uint32_t row = s.want;
+            s.want = NONE;
+            choose(row);
+            if (s.phase == BEGIN && !prepare()) give_up(FAILED, 0u);        /* it is ready already */
+        }
         else if (show_rows()) return 1;
         else if (!s.row_turn && row_next()) { s.row_turn = 1u; return 1; }      /* then the others have their turn */
         else if (log_next()) { s.row_turn = 0; return 1; }
-        else if (s.active && s.service && s.now - s.watched >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
+        else {
+            const uint64_t ago = s.active && s.service ? s.now - s.watched : 0u;
+            if ((ago >= 5u * WATCH_MS || !make_next()) && ago >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
+        }
         s.row_turn = 0;
         return 1;
     }
@@ -1122,10 +1195,25 @@ int fenestra_module_entry(const FxModuleServices *base) {
         if (rc == FX_BUSY) return 0;
         if (rc != FX_OK || !consume(&reply)) return 5;
     }
-    if (s.job == RECIPE && s.phase == FIT) {    /* little for each call: one that takes 100 ms is the end of the module */
+    if (s.phase == FIT) {       /* little for each call: one that takes 100 ms is the end of the module */
         if (!s.fitting) { grade_fit_begin(&s.fit, &s.bake); s.fitting = 1u; }
-        else if (grade_fit_step(&s.fit)) s.phase = BEGIN;
+        else if (grade_fit_step(&s.fit)) {
+            copy(&s.grade[recipe_at()], &s.fit.best, sizeof(s.fit.best));
+            s.ready[recipe_at()] = IS_READY;
+            if (s.job == RECIPE) next();        /* now it needs no cube */
+            else { s.made = s.now; s.job = IDLE; s.phase = POLL; }
+        }
     }
     if (s.job == RECIPE && (s.phase == READ || s.phase == FIT || s.phase == CHUNK) && s.now - s.looked >= LOOK_MS) s.looking = 1u;
+    /* An answer without news costs a pause, so the menu is asked now and then. The row always has one, and lets the next
+     * call come at once: that is also what the computation needs while the camera's service is not open. */
+    const int alone = s.phase == FIT && !s.service;
+    if ((s.job == MAKING && (s.phase == READ || s.phase == FIT)) || alone) {
+        const int row = s.imenu && s.row_shown && !s.no_row;
+        /* the five questions to the menu take longer than some steps of the computation: seldom, the row is enough */
+        const uint32_t pause = s.phase == FIT && !alone ? READY_FIT_LOOK_MS : READY_LOOK_MS;
+        if (s.now - s.looked >= pause || (alone && !row)) s.looking = 1u;
+        else if (row && (alone || s.now - s.rowed >= ROW_MS)) s.rowing = ROW_ASK;
+    }
     return submit(api) == FX_OK ? 0 : 6;
 }

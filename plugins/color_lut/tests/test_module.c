@@ -68,6 +68,7 @@ static uint32_t held;                       /* memory for live view. COMMIT keep
 
 /* ---- the third row of the i menu, as the Port has it ---- */
 static struct { FxImenuRowReply next; char name[FX_IMENU_ROW_MAX][FX_IMENU_ROW_NAME]; uint32_t total, part, active, busy, was_busy, bound, lists, asks; } imenu;
+static uint32_t imenu_focus;                /* flags that every answer of the row has */
 static uint32_t imenu_no = FX_ARGUMENT;     /* the answer to the open; FX_OK: it is there */
 
 /* ---- menu ---- */
@@ -183,6 +184,7 @@ static uint32_t answer_imenu(FxServiceReply *a) {
     imenu.active = v.active;
     imenu.busy = v.busy;
     imenu.was_busy |= v.busy;
+    imenu.next.flags |= (uint16_t)imenu_focus;
     memcpy(a->data, &imenu.next, sizeof(imenu.next));
     a->bytes = sizeof(imenu.next);
     memset(&imenu.next, 0, sizeof(imenu.next));
@@ -437,6 +439,9 @@ status:
 }
 
 static unsigned steps;
+static uint32_t idle_ms = 5;
+enum { STEPS_MAX = 40000000 };
+#define NEVER (UINT64_C(1) << 60)
 static int step(void) {
     const uint32_t sequence = Q.sequence, fitted = s.fitting ? s.fit.at : 0u, part_ = s.fitting ? s.fit.part : 0u;
     const int rc = fenestra_module_entry(&api.base);
@@ -447,7 +452,7 @@ static int step(void) {
     FxServiceReply a = {.sequence = Q.sequence};
     a.result = answer(&a);
     ex.reply = a;
-    api.time_ms += 5;
+    api.time_ms += a.result == FX_EMPTY ? idle_ms : 5u;
     ++steps;
     return 0;
 }
@@ -482,9 +487,10 @@ static void start(void) {
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
     s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
     s.fast = s.live = 0;        /* the exact mode, but for fast_mode() */
+    s.made = NEVER;             /* recipes are made ready only in ready_before() and on the third row */
 }
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
-static void steps_of(unsigned n) { while (n--) assert(!step()); }
+static void steps_of(unsigned n) { while (n--) assert(!step() && steps < STEPS_MAX); }
 static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); waiting = 0; assert(!run()); }
 /* a row beside the filters, as the Port writes it: title and value */
 static const char *row_text(uint32_t at) {
@@ -510,6 +516,8 @@ static void state(const char *filter, const char *text) {
     snprintf(want, sizeof(want), "Status: %s", text);
     if (strcmp(row_text(STATE), want)) { printf("\"%s\", expected \"%s\"\n", row_text(STATE), want); assert(0); }
 }
+/* nothing is kept: the next choice reads and computes */
+static void forget(void) { s.cube[0].grid = s.cube[1].grid = 0; memset(s.ready, 0, sizeof(s.ready)); }
 static void look_again(void) { rest(1100); }
 static void fail(uint32_t op, uint32_t result, uint32_t times) { fail_op = op; fail_result = result; fail_times = times; }
 
@@ -616,9 +624,9 @@ static void fast_mode(void) {
     /* while a recipe is loading: that recipe, in the other mode */
     for (int fits = 0; fits < 2; ++fits) {
         pick(DARK);
-        s.cube[0].grid = s.cube[1].grid = 0;
+        forget();
         press(ONE_);
-        while (s.phase != (fits ? FIT : READ)) assert(!step());
+        while (s.phase != (fits ? FIT : READ)) assert(!step() && steps < STEPS_MAX);
         press(MODE_);
         assert(!run());
         expect(MODE_, "  Mode: exact");
@@ -630,8 +638,9 @@ static void fast_mode(void) {
     /* another choice, or Off, during the fit */
     pick(DARK);
     for (uint32_t other = 0; other < 2; ++other) {
+        forget();
         press(DARK - other);
-        while (s.phase != FIT) assert(!step());
+        while (s.phase != FIT) assert(!step() && steps < STEPS_MAX);
         press(other ? DARK : 0u);
         assert(!run());
         expect(other ? DARK : 0u, other ? "* Dark" : "* Off");
@@ -731,10 +740,11 @@ static void third_row(void) {
     assert(imenu.active == 2 && imenu.lists == 2);
     /* another choice while one is loading: only the last one is made ready */
     const uint32_t had = commits;
+    forget();
     press(1);
-    while (s.phase != FIT) assert(!step());
+    while (s.phase != FIT) assert(!step() && steps < STEPS_MAX);
     imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = 3};
-    while (imenu.next.flags) assert(!step());
+    while (imenu.next.flags) assert(!step() && steps < STEPS_MAX);
     rest(2000);
     assert(imenu.active == 3 && commits == had + 1);
     check_grade(3);
@@ -996,7 +1006,7 @@ static void logs(void) {
         assert(!fail_times && count_of(",main,") == had + 2 && s.log && !card_bound);
         shots(2, 20);
         fail(early[i], FX_IO, 3);
-        while (fail_times) assert(!step());
+        while (fail_times) assert(!step() && steps < STEPS_MAX);
         photo();                        /* still on its way when the log gives up */
         rest(20000);
         assert(!fail_times && count_of(",main,") == had + 2 && !s.log && !card_bound && !recording && !lut_bound);
@@ -1089,7 +1099,7 @@ static void logs(void) {
     for (unsigned at = 0; at < 60; ++at) {
         shots(1, 20);
         press(LOG_);
-        while (s.log) assert(!step());
+        while (s.log) assert(!step() && steps < STEPS_MAX);
         for (unsigned i = 0; i < at; ++i) assert(!step());
         press(LOG_);
         assert(!run());
@@ -1101,7 +1111,7 @@ static void logs(void) {
     /* while a recipe is loading */
     s.cube[0].grid = s.cube[1].grid = 0;
     press(ONE_);
-    while (s.phase != READ) assert(!step());
+    while (s.phase != READ) assert(!step() && steps < STEPS_MAX);
     press(LOG_);
     assert(!run());
     rest(300);
@@ -1109,6 +1119,144 @@ static void logs(void) {
     assert(!s.log && !recording && use_bytes && lut_bound);
     pick(0);
     assert(!lut_bound);
+}
+
+/* recipes are made ready while there is nothing else to do: then a choice reads nothing and computes nothing */
+static void in_use_is(uint32_t recipe) {
+    static LutRaw cube;
+    static GradeFit f;
+    LutParser p;
+    LutBake b;
+    const Recipe *q = &s.recipes.item[recipe - 1];
+    LutRecipe r = {.base_strength = 100, .style_strength = 100, .shadow = q->shadow};
+    if (q->file[0][0]) {
+        uint32_t i = 0;
+        while (strcmp(card[i].name + 5, q->file[0])) ++i;
+        assert(lut_parse_begin(&p, &cube) == LUT_OK && lut_parse_feed(&p, card[i].data, card[i].size) == LUT_OK && lut_parse_end(&p) == LUT_OK);
+        r.base = &cube;
+    }
+    assert(lut_bake_begin(&b, &r) == LUT_OK);
+    grade_fit_begin(&f, &b);
+    while (!grade_fit_step(&f)) {}
+    assert(use_bytes == sizeof(f.best) && !memcmp(&f.best, in_use, sizeof(f.best)) && cam.active_grid == 1);
+}
+static void ready_before(void) {
+    static const char list[] = "[A]\nbase=ONE.CUBE\n[B]\nbase=TWO.CUBE\n[C]\nshadow=4\n[D]\nbase=NO.CUBE\n[E]\nbase=THREE.CUBE\n";
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_cube("TWO.CUBE", 17, 0.6);
+    put_cube("THREE.CUBE", 17, 0.7);
+    put_file("RECIPES.TXT", list);
+    start();
+    s.fast = 1;
+    s.made = 0;
+    pick(1);
+    const uint32_t had = opens;
+    rest(3000);
+    assert(opens == had);                       /* not right after the start */
+    rest(30000);
+    assert(s.ready[0] == IS_READY && s.ready[1] == IS_READY && s.ready[2] == IS_READY && s.ready[3] == CANNOT && s.ready[4] == IS_READY);
+    assert(opens == had + 4 && !files_bound && open_file < 0 && !lut_bound && !s.active && !commits);
+    state("Off", "ready");                      /* the missing one was looked for: not a word about the file that is missing */
+    rest(5000);
+    assert(opens == had + 4);
+    static const uint8_t order[] = {5, 1, 3, 2, 5, 2};
+    for (uint32_t i = 0; i < sizeof(order); ++i) {
+        const unsigned from = steps;
+        pick(order[i]);
+        assert(steps - from < 60 && commits == i + 1);
+        in_use_is(order[i]);
+    }
+    assert(opens == had + 4);
+    pick(4);                                    /* chosen, it is looked for again and says why */
+    state("B", "no cube file");
+    /* the exact mode has nothing to keep; the cubes are read */
+    s.cube[0].grid = s.cube[1].grid = 0;
+    pick(6);
+    assert(cam.active_grid == 17 && opens == had + 6);
+    pick(6);
+    in_use_is(2);
+    /* a new list: everything again */
+    put_cube("ONE.CUBE", 17, 0.5);
+    pick(8);
+    assert(!s.ready[0] && !s.ready[4]);
+    pick(1);
+    in_use_is(1);
+
+    /* a choice while one is made ready: of the same one, of another one, and Off; while it is read and computed */
+    for (uint32_t how = 0; how < 6; ++how) {
+        start();
+        s.fast = 1;
+        s.made = 0;
+        pick(1);
+        while (s.job != MAKING || s.phase != (how & 1 ? FIT : READ)) assert(!step() && steps < STEPS_MAX);
+        const uint32_t making = s.making, wants = how < 2 ? making : how < 4 ? 3u : 0u, reads = opens;
+        press(wants);
+        assert(!run());
+        s.made = NEVER;
+        rest(500);
+        assert(!files_bound && open_file < 0 && s.active == wants);
+        if (wants) in_use_is(wants);
+        if (how < 2) assert(opens == reads);    /* what was done already is not done twice */
+        assert(!s.fitting || s.job == IDLE);
+    }
+    /* with the pauses of the camera, and more: all are ready in time, and a choice in the row is seen soon */
+    imenu_no = FX_OK;
+    for (idle_ms = 33; idle_ms < 200; idle_ms *= 3) {
+        start();
+        s.fast = 1;
+        s.made = 0;
+        pick(1);
+        pick(3);
+        const uint64_t begin = api.time_ms;
+        while (!s.ready[0] || !s.ready[1] || !s.ready[3] || !s.ready[4]) assert(!step() && api.time_ms - begin < 30000u);
+        rest(1000);
+        for (uint32_t i = 0; i < 5; ++i) assert(s.ready[i] == (i == 3 ? CANNOT : IS_READY));
+        imenu_focus = FX_IMENU_ROW_FOCUS;
+        for (const uint64_t end = api.time_ms + 2500u; api.time_ms < end;) assert(!step());
+        imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = 2};
+        const uint64_t from = api.time_ms;
+        const uint32_t before = commits;
+        while (commits == before) assert(!step() && steps < STEPS_MAX);
+        assert(api.time_ms - from < 3u * idle_ms + 100u);
+        /* also while the user stays on the row, and the row is asked all the time meanwhile */
+        forget();
+        const uint32_t asks = imenu.asks;
+        const uint64_t stays = api.time_ms;
+        while (!s.ready[0] || !s.ready[1] || !s.ready[3] || !s.ready[4]) assert(!step() && api.time_ms - stays < 30000u);
+        assert((imenu.asks - asks) * 400u > api.time_ms - stays);
+        /* a choice while one is computed does not wait for its end */
+        forget();
+        while (s.job != MAKING || s.phase != FIT) assert(!step() && steps < STEPS_MAX);
+        const uint32_t made_first = s.making, other = made_first == 3u ? 1u : 3u;
+        imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = (uint16_t)other};
+        const uint64_t chosen_at = api.time_ms;
+        while (s.job == MAKING && s.making == made_first) assert(!step() && api.time_ms - chosen_at < 100u + 2u * idle_ms);
+        imenu_focus = 0;
+        assert(!run());
+        in_use_is(other);
+    }
+    idle_ms = 5;
+    imenu_no = FX_ARGUMENT;
+    /* the camera refuses it when all are ready: the exact mode, and the cubes it needs are read */
+    start();
+    s.fast = 1;
+    s.made = 0;
+    pick(1);
+    rest(40000);
+    s.cube[0].grid = s.cube[1].grid = 0;
+    no_grades = FX_CAPABILITY;
+    pick(1);
+    assert(cam.active_grid == 17);
+    no_grades = 0;
+    /* the end while one is made ready */
+    start();
+    s.fast = 1;
+    s.made = 0;
+    pick(1);
+    while (s.job != MAKING || s.phase != READ) assert(!step() && steps < STEPS_MAX);
+    api.event = FX_EVENT_STOP;
+    while (!step()) {}
+    assert(!files_bound && !menu_bound);
 }
 
 int main(void) {
@@ -1234,9 +1382,9 @@ int main(void) {
         assert(view.on == (uint32_t)!on && held == (uint32_t)!on);
         s.cube[0].grid = s.cube[1].grid = 0;
         press(BOTH);
-        while (s.phase != CHUNK) assert(!step());
+        while (s.phase != CHUNK) assert(!step() && steps < STEPS_MAX);
         press(LIVE_);
-        while (event_count || s.looking) assert(!step());
+        while (event_count || s.looking) assert(!step() && steps < STEPS_MAX);
         assert(s.live == (uint32_t)on && s.job == RECIPE);
         waiting = 0;
         if (fails) fail(OP_CHUNK, FX_BOUNDS, 1);
@@ -1256,7 +1404,7 @@ int main(void) {
     assert(!view.on && !held && !fail_times);
     /* the same in the middle of the preparation */
     press(LIVE_);
-    while (!held) assert(!step());
+    while (!held) assert(!step() && steps < STEPS_MAX);
     waiting = 0;
     fail(OP_LIVE, FX_BUSY, TRIES + 3);
     assert(!run());
@@ -1477,7 +1625,7 @@ int main(void) {
         press(what_[what]);
         const unsigned from = steps;
         if (!what) {
-            while (lut_bound) assert(!step());
+            while (lut_bound) assert(!step() && steps < STEPS_MAX);
             assert(steps - from < 90);          /* 0.45 s */
             if (before_end && at < 1000) assert(commits == had);
         }
@@ -1497,7 +1645,7 @@ int main(void) {
         const uint32_t had = commits;
         if (broken) put_file("RECIPES.TXT", "x\n");
         press(RELOAD);
-        while (!files_bound) assert(!step());
+        while (!files_bound) assert(!step() && steps < STEPS_MAX);
         press(ONE_);
         assert(!run() && commits == had && !lut_bound && !selected);
         expect(0, broken ? "* Off (list line 1)" : "* Off");
@@ -1573,6 +1721,7 @@ int main(void) {
     assert(fenestra_module_entry(&api.base) == 3);
     assert(fenestra_module_entry(0) == 1);
     fast_mode();
+    ready_before();
     logs();
     third_row();
     printf("%u requests\n", steps);
