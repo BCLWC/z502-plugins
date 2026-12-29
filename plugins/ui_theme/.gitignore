@@ -1,0 +1,6 @@
+# Own theme material stays out of this repository, see THEMES.md
+icons_volt.h
+*.FTH
+*.FNT
+*.ICN
+*.HIF

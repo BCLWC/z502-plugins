@@ -1,11 +1,11 @@
 {
   "id": "uitheme",
   "feature": "z502.ui_theme",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "service": "camera.ui.theme",
   "menu": "custom",
   "native_stack_bytes": 32768,
   "user_stack_bytes": 8192,
   "extra_services": ["z63.file", "card.files"],
-  "summary": "Choose a global UI colour palette and optional SD-card menu background. Press OK to apply. Restores saved selection on boot."
+  "summary": "Choose colours, a menu background, fonts and shooting icons from the SD card. Restores the saved look at start; this can be switched off."
 }
