@@ -62,9 +62,16 @@ static uint8_t table[33 * 33 * 33 * 6], in_use[sizeof(table)];
 static uint32_t staged, want_bytes, use_bytes, use_crc, lut_bound, menu_bound, commits, swap;
 static ColorLutStatus cam;
 static ColorLutLiveStatus view;     /* live view */
-static uint32_t view_asks, view_gone;       /* the second: the camera has no time for it */
-static uint32_t no_grades, was_table;       /* the answer of a Port without grades; the last COMMIT was a table */
-static uint32_t held;                       /* memory for live view. COMMIT keeps it, only LIVE gives it back */
+static uint32_t view_asks, view_gone;       /* the second: the camera does not do it */
+static uint32_t no_grades;                  /* the answer of a Port without grades */
+static uint32_t coming;                     /* the domain of what is staged */
+static uint8_t seen[sizeof(ColorLutGrade)]; /* what live view has, if any */
+static uint32_t has_seen, own_view, no_own; /* own_view: photos have something else; no_own: the answer of a Port without that */
+static uint32_t previews;                   /* COMMITs for live view alone */
+static void nothing(void) {
+    has_seen = own_view = 0;
+    view.on = view.built = 0;
+}
 
 /* ---- the third row of the i menu, as the Port has it ---- */
 static struct { FxImenuRowReply next; char name[FX_IMENU_ROW_MAX][FX_IMENU_ROW_NAME]; uint32_t total, part, active, busy, was_busy, bound, lists, asks; } imenu;
@@ -238,7 +245,7 @@ static uint32_t answer(FxServiceReply *a) {
         }
         if (Q.arg[1] == LUT_TOKEN) {
             assert(lut_bound);
-            held = recording = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0;
+            nothing(); recording = lut_bound = use_bytes = staged = want_bytes = cam.active_grid = 0;
             return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
         }
         if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
@@ -334,7 +341,7 @@ static uint32_t answer(FxServiceReply *a) {
     if (Q.arg[1] == CARD_TOKEN) return answer_card(a);
     if (Q.arg[1] == IMENU_TOKEN) return answer_imenu(a);
     assert(Q.arg[1] == LUT_TOKEN && lut_bound);
-    if (switched) { held = recording = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = 0; return switched; }
+    if (switched) { nothing(); recording = use_bytes = staged = want_bytes = cam.active_grid = 0; return switched; }
     if (Q.arg[2] == COLOR_LUT_LOG) {
         ColorLutLog c;
         ColorLutLogPage p = {0};
@@ -356,7 +363,8 @@ static uint32_t answer(FxServiceReply *a) {
         assert(!Q.bytes);
         if (refused(OP_RESTORE)) return fail_result;
         ++restores;
-        held = use_bytes = staged = want_bytes = cam.active_grid = view.on = view.built = was_table = 0;
+        nothing();
+        use_bytes = staged = want_bytes = cam.active_grid = 0;
         goto status;
     }
     if (Q.arg[2] == COLOR_LUT_STAGE_BEGIN) {
@@ -366,9 +374,11 @@ static uint32_t answer(FxServiceReply *a) {
         if (refused(OP_BEGIN)) return fail_result;
         if (b.kind == COLOR_LUT_KIND_GRADE && no_grades) return no_grades;
         if (b.kind == COLOR_LUT_KIND_GRADE) {
-            assert(b.domain == COLOR_LUT_DOMAIN_PHOTO && b.grid == 1 && b.bytes == 800 && !b.flags && !b.reserved);
+            if (b.domain == COLOR_LUT_DOMAIN_LIVE && no_own) return no_own;
+            assert((b.domain == COLOR_LUT_DOMAIN_PHOTO || b.domain == COLOR_LUT_DOMAIN_LIVE) && b.grid == 1 && b.bytes == 800 && !b.flags && !b.reserved);
             want_bytes = b.bytes;
             staged = 0;
+            coming = b.domain;
             cam.kinds = 1;
             goto status;
         }
@@ -377,6 +387,7 @@ static uint32_t answer(FxServiceReply *a) {
         want_bytes = b.bytes;
         staged = 0;
         swap = b.flags;
+        coming = b.domain;
         cam.kinds = b.grid;     /* for COMMIT below */
     } else if (Q.arg[2] == COLOR_LUT_STAGE_CHUNK) {
         ColorLutChunk c;
@@ -393,39 +404,29 @@ static uint32_t answer(FxServiceReply *a) {
         memcpy(&c, Q.data, sizeof(c));
         if (refused(OP_COMMIT)) return fail_result;
         assert(staged == want_bytes && !c.reserved && c.crc32 == crc32(0, table, staged));
+        if (coming == COLOR_LUT_DOMAIN_LIVE) {
+            memcpy(seen, table, sizeof(seen));
+            has_seen = own_view = 1;
+            ++previews;
+            goto status;
+        }
         memcpy(in_use, table, staged);
         use_bytes = staged;
         use_crc = c.crc32;
         cam.active_grid = cam.kinds;
         cam.active_crc32 = c.crc32;
         ++commits;
-        if (use_bytes == 800) { assert(!held || cam.active_grid == 1); }
-        if (use_bytes != 800 || was_table) view.on = view.built = held = 0;
-        was_table = use_bytes != 800;
+        if (use_bytes == 800) { memcpy(seen, in_use, sizeof(seen)); has_seen = 1; own_view = 0; }
+        else if (!own_view) nothing();
     } else if (Q.arg[2] == COLOR_LUT_LIVE) {
         ColorLutLive c;
         assert(Q.bytes == sizeof(c));
         memcpy(&c, Q.data, sizeof(c));
-        assert(c.on <= 1 && !c.reserved && use_bytes);
+        assert(c.on <= 1 && !c.reserved && (!c.on || has_seen));         /* never the preview that costs memory */
         if (refused(OP_LIVE)) return fail_result;
         view_asks += !c.on || !view.on;         /* those that change something */
-        if (use_bytes == 800) {
-            held = view.on = c.on;
-            view.built = view.total = 1;
-            memcpy(a->data, &view, sizeof(view));
-            a->bytes = sizeof(view);
-            return FX_OK;
-        }
-        view.total = 4129;
-        if (!c.on) held = view.on = view.built = view_gone = view.skip = 0;
-        else if (view_gone) {
-            held = view.on = view.built = 0;
-            view.skip = COLOR_LUT_SKIP_SLOW;
-        } else {
-            held = 1;
-            view.built = view.built + 256 < view.total ? view.built + 256 : view.total;
-            view.on = view.built == view.total;
-        }
+        view.on = view_gone ? 0 : c.on;
+        view.built = view.total = 1;
         memcpy(a->data, &view, sizeof(view));
         a->bytes = sizeof(view);
         return FX_OK;
@@ -461,7 +462,7 @@ static int run(void) {
     for (int i = 0; i < 40000; ++i) {
         const int rc = step();
         if (rc) return rc;
-        if (waiting && s.want == NONE && !event_count && !s.looking && !s.old_list && !s.rowing) return 0;
+        if (waiting && s.want == NONE && !event_count && !s.looking && !s.old_list && !s.rowing && s.job != RECIPE && s.job != SHOWING) return 0;
         waiting = 0;
     }
     assert(!"does not come to rest");
@@ -473,7 +474,8 @@ static void start(void) {
     memset(&cam, 0, sizeof(cam));
     memset(&view, 0, sizeof(view));
     memset(&imenu, 0, sizeof(imenu));
-    view_asks = view_gone = 0;
+    view_asks = view_gone = no_own = previews = 0;
+    nothing();
     cam.cache_bytes = 1u << 20;
     free(book);
     book = 0;
@@ -487,9 +489,11 @@ static void start(void) {
     assert(!run() && menu_bound && registered == ROWS && shown_rows == 1 && !strcmp(shown[0], "* Off"));
     assert(!files_bound && !lut_bound && !opens);    /* nothing is read before the user asks */
     s.begun = START_TRIES;      /* the list only when it is asked for, but for by_itself() */
-    s.fast = s.live = 0;        /* the exact mode, but for fast_mode() */
+    s.fast = s.live = 0;        /* the exact mode without live view, but after usual() */
+    s.live_set = 1;
     s.made = NEVER;             /* recipes are made ready only in ready_before() and on the third row */
 }
+static void usual(void) { s.fast = 1; s.live_set = 0; }     /* what the camera begins with */
 static void pick(uint32_t row) { press(row); assert(!run() && !files_bound && open_file < 0); }
 static void steps_of(unsigned n) { while (n--) assert(!step() && steps < STEPS_MAX); }
 static void rest(uint32_t ms) { for (const uint64_t end = api.time_ms + ms; api.time_ms < end;) assert(!step()); waiting = 0; assert(!run()); }
@@ -532,17 +536,36 @@ static void check_table(const LutRaw *base, const LutRaw *style, int shadow) {
     assert(use_bytes == n * 6 && !memcmp(want, in_use, use_bytes) && lut_bound);
 }
 
-static void check_grade(uint32_t recipe) {
+/* the settings of a recipe, computed from the files on the card */
+static ColorLutGrade grade_for(uint32_t recipe) {
+    static LutRaw cube[2];
     static GradeFit f;
-    static LutBake b;
+    LutParser p;
+    LutBake b;
     const Recipe *q = &s.recipes.item[recipe - 1];
-    LutRecipe r = {.base_strength = 100, .style_strength = 100, .shadow = q->shadow};
-    for (int i = 0; i < 2; ++i) if (s.cube[i].grid && !strcmp(s.cube_name[i], q->file[0])) r.base = &s.cube[i];
+    LutRecipe r = {.base_strength = (uint32_t)q->strength[0], .style_strength = (uint32_t)q->strength[1], .shadow = q->shadow};
+    for (int k = 0; k < 2; ++k) if (q->file[k][0]) {
+        uint32_t i = 0;
+        while (strcmp(card[i].name + 5, q->file[k])) ++i;
+        assert(lut_parse_begin(&p, &cube[k]) == LUT_OK && lut_parse_feed(&p, card[i].data, card[i].size) == LUT_OK && lut_parse_end(&p) == LUT_OK);
+        *(k ? &r.style : &r.base) = &cube[k];
+    }
     assert(lut_bake_begin(&b, &r) == LUT_OK);
     grade_fit_begin(&f, &b);
     while (!grade_fit_step(&f)) {}
-    assert(use_bytes == sizeof(f.best) && !memcmp(&f.best, in_use, sizeof(f.best)) && cam.active_grid == 1);
+    return f.best;
 }
+static void check_grade(uint32_t recipe) {
+    const ColorLutGrade want = grade_for(recipe);
+    assert(use_bytes == sizeof(want) && !memcmp(&want, in_use, sizeof(want)) && cam.active_grid == 1);
+}
+/* live view has the settings of this recipe, whatever photos have. 0: the camera's colours */
+static void sees_at(int from, uint32_t recipe) {
+    int right = view.on == (recipe != 0);
+    if (right && recipe) { const ColorLutGrade want = grade_for(recipe); right = has_seen && !memcmp(&want, seen, sizeof(want)); }
+    if (!right) { printf("line %d: live view does not show recipe %u\n", from, recipe); assert(0); }
+}
+#define sees(recipe) sees_at(__LINE__, recipe)
 
 /* the usual mode: the recipe goes into the colour hardware, and live view comes with it */
 static void fast_mode(void) {
@@ -551,17 +574,17 @@ static void fast_mode(void) {
     put_cube("ONE.CUBE", 17, 0.8);
     for (int how = 0; how < 2; ++how) {
         start();
-        s.fast = 1;
+        usual();
         s.floats = how ? 0 : 1;                 /* the camera may refuse floating point to modules */
         put_file("RECIPES.TXT", list);
         pick(1);
         expect(MODE_, how ? "  Mode: exact only" : "  Mode: fast");
-        expect(LIVE_, how ? "  Live view: off" : "  Live view: on");
+        expect(LIVE_, how ? "  Live view: not here" : "  Live view: on");
         pick(ONE_);
         assert(cam.active_grid == (how ? 17u : 1u) && view.on == !how);
     }
     start();
-    s.fast = 1;
+    usual();
     put_file("RECIPES.TXT", list);
     pick(1);
     state("Off", "ready");
@@ -589,29 +612,32 @@ static void fast_mode(void) {
     check_grade(DARK);
     assert(view.on && commits == 2 && steps - from < 800);
 
-    /* to the exact mode and back, with the recipe in use. Live view is off there by itself, unless somebody wants it */
-    pick(MODE_);
-    expect(MODE_, "  Mode: exact");
-    expect(LIVE_, "  Live view: off");
-    expect(DARK, "* Dark");
-    assert(cam.active_grid == 33 && !view.on && commits == 3);
-    pick(MODE_);
-    expect(MODE_, "  Mode: fast");
-    expect(LIVE_, "  Live view: on");
-    check_grade(DARK);
-    assert(view.on);
+    /* to the exact mode and back, with the recipe in use: live view stays as it is */
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t asked = view_asks;
+        pick(MODE_);
+        expect(MODE_, "  Mode: exact");
+        expect(LIVE_, "  Live view: on");
+        expect(DARK, "* Dark");
+        assert(cam.active_grid == 33 && own_view);
+        sees(DARK);
+        pick(MODE_);
+        expect(MODE_, "  Mode: fast");
+        expect(LIVE_, "  Live view: on");
+        check_grade(DARK);
+        sees(DARK);
+        assert(!own_view && view_asks == asked);        /* never off in between */
+    }
     pick(LIVE_);
-    assert(!view.on && commits == 4);
+    assert(!view.on);
     pick(MODE_);
+    expect(LIVE_, "  Live view: off");
+    assert(!view.on && !own_view);
     pick(MODE_);
     expect(LIVE_, "  Live view: off");
     assert(!view.on && cam.active_grid == 1);
     pick(LIVE_);
-    pick(MODE_);
-    expect(LIVE_, "  Live view: on");
-    assert(view.on && view.total > 1);
-    pick(MODE_);
-    assert(view.on && view.total == 1);
+    sees(DARK);
     /* without a recipe */
     pick(0);
     assert(!lut_bound);
@@ -633,8 +659,10 @@ static void fast_mode(void) {
         expect(MODE_, "  Mode: exact");
         expect(ONE_, "* One");
         assert(cam.active_grid == 17);
+        sees(ONE_);
         pick(MODE_);
         assert(cam.active_grid == 1);
+        sees(ONE_);
     }
     /* another choice, or Off, during the fit */
     pick(DARK);
@@ -649,13 +677,16 @@ static void fast_mode(void) {
 
     /* no memory for the exact mode: back to the fast one, with the filter still in use */
     pick(DARK);
+    press(MODE_);
+    while (!own_view) assert(!step() && steps < STEPS_MAX);     /* live view has its own, the table is next */
     fail(OP_BEGIN, FX_BUDGET, TRIES);
-    pick(MODE_);
+    assert(!run());
     expect(MODE_, "  Mode: fast");
     expect(LIVE_, "  Live view: on");
     state("Dark", "no memory");
     check_grade(DARK);
-    assert(view.on && fail_times == TRIES - 1);
+    sees(DARK);
+    assert(fail_times == TRIES - 1);
     fail(0, 0, 0);
     pick(MODE_);
     expect(MODE_, "  Mode: exact");
@@ -676,15 +707,35 @@ static void fast_mode(void) {
         expect(MODE_, "  Mode: fast");
         pick(ONE_);
         expect(MODE_, "  Mode: exact only");
-        expect(LIVE_, "  Live view: off");
+        expect(LIVE_, "  Live view: not here");
         expect(ONE_, "* One");
         assert(cam.active_grid == 17 && !view.on);
+        pick(LIVE_);
+        expect(LIVE_, "  Live view: not here");
+        s.live_set = 0;
         no_grades = 0;
         pick(DARK);
         assert(cam.active_grid == 33);
         pick(RELOAD);
         pick(ONE_);
         assert(cam.active_grid == 1 && view.on);
+    }
+    /* a Port that has grades, but not for live view alone: photos in the exact mode, and live view in the fast one */
+    for (unsigned i = 0; i < 3; ++i) {
+        no_own = no[i];
+        pick(ONE_);
+        pick(MODE_);
+        expect(MODE_, "  Mode: exact");
+        expect(LIVE_, "  Live view: not here");
+        expect(ONE_, "* One");
+        assert(cam.active_grid == 17 && !view.on);
+        const uint32_t asked = view_asks;
+        rest(5000);
+        assert(view_asks == asked);
+        pick(MODE_);
+        expect(LIVE_, "  Live view: on");
+        sees(ONE_);
+        no_own = 0;
     }
     /* no memory, busy: as in the exact mode */
     fail(OP_COMMIT, FX_BUSY, 20);
@@ -703,12 +754,15 @@ static void fast_mode(void) {
     pick(RELOAD);
     expect(2, "  Mode: exact");
     pick(1);
-    assert(cam.active_grid == 17 && !view.on);
+    assert(cam.active_grid == 17);
+    sees(1);
     put_file("RECIPES.TXT", "mode=fast\nlive_view=off\n[One]\nbase=ONE.CUBE\n");
     pick(4);
     expect(2, "  Mode: fast");
     pick(1);
     assert(cam.active_grid == 1 && !view.on);
+    pick(2);
+    assert(cam.active_grid == 17 && !view.on && !own_view);
 }
 
 /* the third row of the i menu: all of it goes through the requests of the module */
@@ -718,7 +772,7 @@ static void third_row(void) {
     put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n[Dark]\nshadow=4\n[\xe6\x9a\x97]\nshadow=3\n[Gone]\nbase=NO.CUBE\n");
     imenu_no = FX_OK;
     start();
-    s.fast = 1;
+    usual();
     rest(1500);
     assert(imenu.bound && imenu.total == 1 && !strcmp(imenu.name[0], "Off") && !opens && !lut_bound);    /* nothing is read yet */
     /* the user goes there: the list is loaded, nothing is switched on */
@@ -795,7 +849,7 @@ static void third_row(void) {
     rest(2500);
     assert(imenu.total == RECIPE_MAX + 1 && !imenu.active && !strcmp(imenu.name[0], "Off (switched off)"));
     /* the log has its turn too */
-    s.fast = 1;
+    usual();
     pick(RECIPE_MAX + 6);
     rest(500);
     const uint32_t asks = imenu.asks, logs_ = log_asks;
@@ -903,7 +957,7 @@ static void logs(void) {
     put_cube("ONE.CUBE", 17, 0.8);
     put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n[Dark]\nshadow=4\n");
     start();
-    s.fast = 1;
+    usual();
     pick(1);
     expect(LOG_, "  Log: off");
     rest(5000);
@@ -929,13 +983,16 @@ static void logs(void) {
     rest(300);
     shots(5, 100);
     pick(MODE_);
-    assert(use_bytes == 17 * 17 * 17 * 6 && !view.on);
+    assert(use_bytes == 17 * 17 * 17 * 6);
+    sees(ONE_);
     shots(3, 700);
     pick(LIVE_);
-    assert(view.on);
+    assert(!view.on);
+    pick(LIVE_);
+    sees(ONE_);
     pick(0);
     expect(0, "* Off");
-    assert(lut_bound && !use_bytes && !held && restores == 1 && recording);
+    assert(lut_bound && !use_bytes && !has_seen && restores == 1 && recording);
     shots(2, 100);
     rest(4000);
     assert(entries() == 30 && count_of(",main,fast,\"One\",0.0,") == 5 && count_of(",main,exact,\"One\",500.0,") == 3 && count_of(",main,off,,") == 22);
@@ -1080,10 +1137,13 @@ static void logs(void) {
     expect(0, "* Off");
     assert(!fail_times && lut_bound && recording && !use_bytes && s.log);
     /* a recipe that fails leaves nothing in the camera */
+    press(ONE_);
+    while (!own_view || s.showing || s.phase != CHUNK) assert(!step() && steps < STEPS_MAX);
+    waiting = 0;
     fail(OP_CHUNK, FX_IO, 1);
-    pick(ONE_);
+    assert(!run());
     expect(0, "* Off (failed)");
-    assert(!staged && lut_bound && recording);
+    assert(!staged && !has_seen && !view.on && lut_bound && recording);
     /* twice in a hurry is not at all, as the menu shows it */
     press(LOG_); press(LOG_);
     assert(!run());
@@ -1123,24 +1183,6 @@ static void logs(void) {
 }
 
 /* recipes are made ready while there is nothing else to do: then a choice reads nothing and computes nothing */
-static void in_use_is(uint32_t recipe) {
-    static LutRaw cube;
-    static GradeFit f;
-    LutParser p;
-    LutBake b;
-    const Recipe *q = &s.recipes.item[recipe - 1];
-    LutRecipe r = {.base_strength = 100, .style_strength = 100, .shadow = q->shadow};
-    if (q->file[0][0]) {
-        uint32_t i = 0;
-        while (strcmp(card[i].name + 5, q->file[0])) ++i;
-        assert(lut_parse_begin(&p, &cube) == LUT_OK && lut_parse_feed(&p, card[i].data, card[i].size) == LUT_OK && lut_parse_end(&p) == LUT_OK);
-        r.base = &cube;
-    }
-    assert(lut_bake_begin(&b, &r) == LUT_OK);
-    grade_fit_begin(&f, &b);
-    while (!grade_fit_step(&f)) {}
-    assert(use_bytes == sizeof(f.best) && !memcmp(&f.best, in_use, sizeof(f.best)) && cam.active_grid == 1);
-}
 static void ready_before(void) {
     static const char list[] = "[A]\nbase=ONE.CUBE\n[B]\nbase=TWO.CUBE\n[C]\nshadow=4\n[D]\nbase=NO.CUBE\n[E]\nbase=THREE.CUBE\n";
     put_cube("ONE.CUBE", 17, 0.8);
@@ -1148,7 +1190,7 @@ static void ready_before(void) {
     put_cube("THREE.CUBE", 17, 0.7);
     put_file("RECIPES.TXT", list);
     start();
-    s.fast = 1;
+    usual();
     s.made = 0;
     pick(1);
     const uint32_t had = opens;
@@ -1165,28 +1207,57 @@ static void ready_before(void) {
         const unsigned from = steps;
         pick(order[i]);
         assert(steps - from < 60 && commits == i + 1);
-        in_use_is(order[i]);
+        check_grade(order[i]);
     }
     assert(opens == had + 4);
     pick(4);                                    /* chosen, it is looked for again and says why */
     state("B", "no cube file");
-    /* the exact mode has nothing to keep; the cubes are read */
+    /* the exact mode reads the cubes for its table; what live view gets is ready */
     s.cube[0].grid = s.cube[1].grid = 0;
     pick(6);
     assert(cam.active_grid == 17 && opens == had + 6);
+    sees(2);
     pick(6);
-    in_use_is(2);
+    check_grade(2);
+    /* the exact mode: live view has the choice at once, the table comes after it */
+    pick(6);
+    static const uint8_t exact[] = {5, 1, 3, 2};
+    for (uint32_t i = 0; i < sizeof(exact); ++i) {
+        const unsigned from = steps;
+        const uint32_t before = commits, shown_ = previews;
+        press(exact[i]);
+        while (previews == shown_) assert(!step() && steps < STEPS_MAX);
+        assert(steps - from < 40 && commits == before);
+        sees(exact[i]);
+        assert(!run() && commits == before + 1 && previews == shown_ + 1 && s.active == exact[i] && use_bytes != 800);
+    }
+    /* switched on with nothing ready; meanwhile another choice, or off again */
+    for (uint32_t how = 0; how < 6; ++how) {
+        pick(7);
+        pick(how & 1 ? 1 : 3);
+        assert(!view.on);
+        forget();
+        press(7);
+        while (s.job != SHOWING || s.phase != (how < 2 ? FIT : CHUNK)) assert(!step() && steps < STEPS_MAX);
+        const uint32_t other = how & 1 ? 2u : 5u;
+        if (how < 4) press(other); else press(7);
+        assert(!run() && s.job == IDLE);
+        if (how < 4) { sees(other); assert(s.active == other); }
+        else { sees(0); assert(s.active == (how & 1 ? 1u : 3u)); pick(7); }
+        assert(use_bytes != 800 && s.live);
+    }
+    pick(6);
     /* a new list: everything again */
     put_cube("ONE.CUBE", 17, 0.5);
     pick(8);
     assert(!s.ready[0] && !s.ready[4]);
     pick(1);
-    in_use_is(1);
+    check_grade(1);
 
     /* a choice while one is made ready: of the same one, of another one, and Off; while it is read and computed */
     for (uint32_t how = 0; how < 6; ++how) {
         start();
-        s.fast = 1;
+        usual();
         s.made = 0;
         pick(1);
         while (s.job != MAKING || s.phase != (how & 1 ? FIT : READ)) assert(!step() && steps < STEPS_MAX);
@@ -1196,7 +1267,7 @@ static void ready_before(void) {
         s.made = NEVER;
         rest(500);
         assert(!files_bound && open_file < 0 && s.active == wants);
-        if (wants) in_use_is(wants);
+        if (wants) check_grade(wants);
         if (how < 2) assert(opens == reads);    /* what was done already is not done twice */
         assert(!s.fitting || s.job == IDLE);
     }
@@ -1204,7 +1275,7 @@ static void ready_before(void) {
     imenu_no = FX_OK;
     for (idle_ms = 33; idle_ms < 200; idle_ms *= 3) {
         start();
-        s.fast = 1;
+        usual();
         s.made = 0;
         pick(1);
         pick(3);
@@ -1234,13 +1305,13 @@ static void ready_before(void) {
         while (s.job == MAKING && s.making == made_first) assert(!step() && api.time_ms - chosen_at < 100u + 2u * idle_ms);
         imenu_focus = 0;
         assert(!run());
-        in_use_is(other);
+        check_grade(other);
     }
     idle_ms = 5;
     imenu_no = FX_ARGUMENT;
     /* the camera refuses it when all are ready: the exact mode, and the cubes it needs are read */
     start();
-    s.fast = 1;
+    usual();
     s.made = 0;
     pick(1);
     rest(40000);
@@ -1249,9 +1320,18 @@ static void ready_before(void) {
     pick(1);
     assert(cam.active_grid == 17);
     no_grades = 0;
+    /* the exact mode makes them ready too, but not without live view */
+    for (uint32_t on = 0; on < 2; ++on) {
+        start();
+        s.live = on;
+        s.made = 0;
+        pick(1);
+        rest(40000);
+        assert(s.ready[0] == (on ? IS_READY : NOT_READY_YET) && s.ready[4] == s.ready[0]);
+    }
     /* the end while one is made ready */
     start();
-    s.fast = 1;
+    usual();
     s.made = 0;
     pick(1);
     while (s.job != MAKING || s.phase != READ) assert(!step() && steps < STEPS_MAX);
@@ -1312,109 +1392,148 @@ int main(void) {
     pick(ONE_);
     assert(opens == 1 && commits == 5 && !view_asks);
 
-    /* Live view: asked for on its own, and again after each recipe. */
+    /* Live view: the recipe in use, and from then on each one, before its table */
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
     expect(ONE_, "* One");
-    assert(view.on && view_asks == 17 && selected == ONE_ && commits == 5);
+    sees(ONE_);
+    assert(view_asks == 1 && previews == 1 && selected == ONE_ && commits == 5);
+    check_table(&one, 0, 0);
+    press(BOTH);
+    while (previews == 1) assert(!step() && steps < STEPS_MAX);
+    sees(BOTH);
+    assert(commits == 5);
+    check_table(&one, 0, 0);                    /* photos have the one before until the table is complete */
+    assert(!run() && commits == 6 && previews == 2);
+    check_table(&one, &two, 0);
+    sees(BOTH);
     pick(TONES);
-    assert(view.on && view_asks == 34);
+    sees(TONES);
+    check_table(0, 0, -3);
     look_again();
-    assert(view.on && view_asks == 34);
+    rest(20000);
+    assert(view.on && view_asks == 1 && previews == 3);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
-    assert(!view.on && view_asks == 35 && lut_bound);
+    assert(!view.on && view_asks == 2 && lut_bound);
     pick(ONE_);
-    assert(!view.on && view_asks == 35);
+    assert(!view.on && view_asks == 2 && previews == 3);
     /* without a recipe it is only remembered */
     pick(0);
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
     expect(0, "* Off");
-    assert(view_asks == 35 && !lut_bound);
+    assert(view_asks == 2 && !lut_bound);
     pick(ONE_);
-    assert(view.on && view_asks == 52);
-    /* What goes wrong there does not touch the recipe, and the next choice tries again. */
-    static const struct { uint32_t result; const char *text; } blind[] = {
-        {FX_BUDGET, "  Live view: no memory"}, {FX_STATE, "  Live view: not here"}, {FX_ARGUMENT, "  Live view: not here"},
-        {FX_BUSY, "  Live view: busy"}, {FX_BOUNDS, "  Live view: failed"}};
-    for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) {
-        pick(TONES);
-        fail(OP_LIVE, blind[i].result, TRIES + 3);
-        pick(ONE_);
+    sees(ONE_);
+    assert(view_asks == 3);
+    /* What goes wrong there does not touch the recipe, and switching it on tries again. */
+    static const struct { uint32_t op, result; const char *text; } blind[] = {
+        {OP_LIVE, FX_BUDGET, "  Live view: failed"}, {OP_LIVE, FX_STATE, "  Live view: not here"}, {OP_LIVE, FX_ARGUMENT, "  Live view: not here"},
+        {OP_LIVE, FX_BUSY, "  Live view: busy"}, {OP_LIVE, FX_BOUNDS, "  Live view: failed"},
+        {OP_BEGIN, FX_CAPABILITY, "  Live view: not here"}, {OP_BEGIN, FX_STATE, "  Live view: not here"}, {OP_BEGIN, FX_ARGUMENT, "  Live view: not here"},
+        {OP_BEGIN, FX_BUDGET, "  Live view: failed"}, {OP_BEGIN, FX_BUSY, "  Live view: busy"},
+        {OP_CHUNK, FX_BOUNDS, "  Live view: failed"}, {OP_COMMIT, FX_INTEGRITY, "  Live view: failed"}, {OP_COMMIT, FX_BUSY, "  Live view: busy"}};
+    for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) for (int alone = 0; alone < 2; ++alone) {
+        pick(0);
+        if (alone) {                            /* switched on with a recipe in use, or on already */
+            pick(LIVE_);
+            pick(ONE_);
+        }
+        fail(blind[i].op, blind[i].result, blind[i].result == FX_BUSY ? TRIES + 1 : 1);
+        pick(alone ? (uint32_t)LIVE_ : (uint32_t)ONE_);
+        assert(!fail_times);
         expect(LIVE_, blind[i].text);
         expect(0, "  Off");
         expect(ONE_, "* One");
         check_table(&one, 0, 0);
-        fail(0, 0, 0);
+        assert(!view.on);
+        rest(3000);
+        assert(!view.on);
         pick(LIVE_);
         expect(LIVE_, "  Live view: on");
-        assert(view.on);
+        sees(ONE_);
     }
-    fail(OP_LIVE, FX_BUSY, 60);
+    /* the recipe before is not left in live view when the new one cannot go there */
+    pick(TONES);
+    fail(OP_COMMIT, FX_INTEGRITY, 1);
+    pick(ONE_);
+    expect(LIVE_, "  Live view: failed");
+    expect(ONE_, "* One");
+    assert(!view.on);
+    pick(LIVE_);
+    sees(ONE_);
+    fail(OP_BEGIN, FX_BUSY, 60);
     pick(TONES);
     expect(LIVE_, "  Live view: on");
-    assert(view.on && !fail_times);
-    fail(OP_LIVE, FX_STALE, 1);                 /* the main switch in between: all of it again */
+    sees(TONES);
+    assert(!fail_times);
+    /* the main switch in between: all of it again */
+    static const uint32_t cut_at[] = {OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_LIVE};
+    for (unsigned i = 0; i < sizeof(cut_at) / sizeof(*cut_at); ++i) {
+        pick(0);
+        fail(cut_at[i], FX_STALE, 1);
+        pick(i & 1 ? TONES : ONE_);
+        assert(!fail_times);
+        expect(0, "  Off");
+        sees(i & 1 ? TONES : ONE_);
+    }
     pick(ONE_);
+    /* a table that fails: live view goes back to the recipe that photos have */
+    press(BOTH);
+    while (!own_view || s.showing || s.phase != CHUNK) assert(!step() && steps < STEPS_MAX);
+    waiting = 0;
+    sees(BOTH);
+    fail(OP_CHUNK, FX_BOUNDS, 1);
+    assert(!run());
     expect(ONE_, "* One");
-    assert(view.on);
-    /* the camera had no time for it */
-    rest(20000);
+    expect(BOTH, "! Both");
     expect(LIVE_, "  Live view: on");
+    check_table(&one, 0, 0);
+    sees(ONE_);
+    /* it went off by itself: the list says so, and nobody has to press anything */
     view_gone = 1;
-    held = view.on = view.built = 0;
-    rest(1100);                                 /* nobody has to press anything */
-    expect(LIVE_, "  Live view: too slow");
+    view.on = 0;
+    rest(1100);
+    expect(LIVE_, "  Live view: failed");
     expect(ONE_, "* One");
-    assert(!view.on && !held && !s.held);
+    assert(!view.on && !s.held);
+    view_gone = 0;
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
-    assert(view.on);
-    /* the camera took it for the memory of a new table, which then did not come: it is made again */
-    held = view.on = view.built = 0;
-    rest(1100);
-    expect(LIVE_, "  Live view: on");
-    assert(view.on && held);
-    /* the switch is used while a recipe is loading, which then fails or not: the list tells the truth, no memory is kept */
-    for (int on = 0; on < 2; ++on) for (int fails = 0; fails < 2; ++fails) {
+    sees(ONE_);
+    /* the switch is used while a recipe is loading, which then fails or not: the list tells the truth */
+    for (int on = 0; on < 2; ++on) for (int fails = 0; fails < 2; ++fails) for (int early = 0; early < 2; ++early) {
         if (s.live == (uint32_t)on) pick(LIVE_);
         pick(TONES);
-        assert(view.on == (uint32_t)!on && held == (uint32_t)!on);
+        assert(view.on == (uint32_t)!on);
         s.cube[0].grid = s.cube[1].grid = 0;
+        if (early) memset(s.ready, 0, sizeof(s.ready));
         press(BOTH);
-        while (s.phase != CHUNK) assert(!step() && steps < STEPS_MAX);
+        while (early ? s.phase != READ : s.phase != CHUNK || s.showing) assert(!step() && steps < STEPS_MAX);
         press(LIVE_);
         while (event_count || s.looking) assert(!step() && steps < STEPS_MAX);
         assert(s.live == (uint32_t)on && s.job == RECIPE);
         waiting = 0;
-        if (fails) fail(OP_CHUNK, FX_BOUNDS, 1);
-        assert(!run());
+        if (fails) {
+            while (s.phase != CHUNK || s.showing) assert(!step() && steps < STEPS_MAX);
+            waiting = 0;
+            fail(OP_CHUNK, FX_BOUNDS, 1);
+        }
+        assert(!run() && !fail_times);
         expect(LIVE_, on ? "  Live view: on" : "  Live view: off");
         expect(fails ? TONES : BOTH, fails ? "* Tones" : "* Both");
-        assert(view.on == (uint32_t)on && held == (uint32_t)on);
+        sees(!on ? 0 : fails ? TONES : BOTH);
     }
     /* the camera is busy for long when it is switched off: later, and the menu works meanwhile */
     fail(OP_LIVE, FX_BUSY, TRIES + 5);
     pick(LIVE_);
     expect(LIVE_, "  Live view: ending");
-    assert(view.on && held);
+    assert(view.on);
     look_again();
     rest(8000);
     expect(LIVE_, "  Live view: off");
-    assert(!view.on && !held && !fail_times);
-    /* the same in the middle of the preparation */
-    press(LIVE_);
-    while (!held) assert(!step() && steps < STEPS_MAX);
-    waiting = 0;
-    fail(OP_LIVE, FX_BUSY, TRIES + 3);
-    assert(!run());
-    expect(LIVE_, "  Live view: busy");
-    fail(0, 0, 0);
-    assert(!view.on && held);
-    rest(1100);
-    expect(LIVE_, "  Live view: busy");
-    assert(!view.on && !held);
+    assert(!view.on && !fail_times);
     /* "ending", and on again before it has ended */
     pick(LIVE_);
     assert(view.on);
@@ -1427,20 +1546,23 @@ int main(void) {
     assert(view.on);
     /* an older Port is asked once, not every second */
     pick(LIVE_);
-    fail(OP_LIVE, FX_ARGUMENT, 99);
+    no_own = FX_CAPABILITY;
+    pick(BOTH);                                 /* not the one that live view had */
+    const uint32_t shown_before = previews;
     pick(LIVE_);
     expect(LIVE_, "  Live view: not here");
     rest(5000);
-    assert(fail_times == 98);
-    fail(0, 0, 0);
+    assert(previews == shown_before && !view.on);
+    no_own = 0;
     /* the main switch, noticed while asking for live view */
     pick(LIVE_);
+    sees(BOTH);
     fail(OP_LIVE, FX_STALE, 1);
     rest(1100);
     expect(0, "* Off (switched off)");
     assert(!lut_bound);
     pick(ONE_);
-    assert(view.on);
+    sees(ONE_);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
     opens = 0;
@@ -1635,7 +1757,7 @@ int main(void) {
         if (what == 1) { expect(ONE_, "* One"); expect(BOTH, "  Both"); check_table(&one, 0, 0); assert(selected == ONE_); }
         if (what == 2 || what == 3 || what == 5) { expect(BOTH, "* Both"); check_table(&one, &two, 0); assert(selected == BOTH); }
         if (what == 3 || what == 5) assert(commits == had + 1 && opens == 2);
-        if (what == 5) { expect(LIVE_, "  Live view: on"); assert(view.on); pick(LIVE_); }
+        if (what == 5) { expect(LIVE_, "  Live view: on"); sees(BOTH); pick(LIVE_); }
         expect(LIVE_, "  Live view: off");
         if (what == 2) assert(opens == 2);
     }
