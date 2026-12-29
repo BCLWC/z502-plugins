@@ -52,6 +52,9 @@ static char *book;
 static size_t book_size;                    /* the text of all files, one after another */
 static uint32_t card_bound, book_open, writes, books;       /* books: the files 1..books are on the card */
 static uint64_t last_photo;
+/* the settings: 32 bytes or none */
+static uint8_t kept_file[32];
+static uint32_t kept_bytes, keeps, keep_open, card_is_out;
 
 /* ---- camera ---- */
 static ColorLutLogEntry taken[COLOR_LUT_LOG_KEPT];
@@ -65,6 +68,7 @@ static ColorLutLiveStatus view;     /* live view */
 static uint32_t view_asks, view_gone;       /* the second: the camera does not do it */
 static uint32_t no_grades;                  /* the answer of a Port without grades */
 static uint32_t coming;                     /* the domain of what is staged */
+static uint32_t base_coming, photo_base, view_base, no_base;   /* on the Neutral Picture Control; the answer of a Port without it */
 static uint8_t seen[sizeof(ColorLutGrade)]; /* what live view has, if any */
 static uint32_t has_seen, own_view, no_own; /* own_view: photos have something else; no_own: the answer of a Port without that */
 static uint32_t previews;                   /* COMMITs for live view alone */
@@ -109,7 +113,7 @@ static int refused(uint32_t op) {
     return 1;
 }
 enum { OP_FILES = 1, OP_OPEN, OP_READ, OP_LUT, OP_BEGIN, OP_CHUNK, OP_COMMIT, OP_QUERY, OP_LIST, OP_CLOSE_LUT, OP_LIVE,
-       OP_SHOW, OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE };
+       OP_SHOW, OP_ROW_OPEN, OP_ROW_LIST, OP_ROW_ASK, OP_ROW_CLOSE, OP_LOG, OP_RESTORE, OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE, OP_KEPT_OPEN, OP_KEPT_READ };
 
 static void photo(void) {
     last_photo = api.time_ms;
@@ -128,6 +132,15 @@ static uint32_t answer_card(FxServiceReply *a) {
     assert(Q.bytes >= sizeof(f));
     memcpy(&f, Q.data, sizeof(f));
     if (Q.arg[2] == FX_FILE_OPEN) {
+        if (f.mode == FX_FILE_WRITE_TRUNCATE) {
+            assert(!book_open && !keep_open && Q.bytes == sizeof(f) && !f.handle && !f.bytes && !strcmp(f.name, "COLORLUT.CFG"));
+            if (refused(OP_SAVE_OPEN)) return fail_result;
+            if (card_is_out) return FX_IO;
+            keep_open = 1;
+            kept_bytes = 0;
+            a->value[0] = 11;
+            return FX_OK;
+        }
         /* as the camera does it: never an old file */
         assert(!book_open && Q.bytes == sizeof(f) && f.mode == FX_FILE_CREATE_EXCLUSIVE && !f.handle && !f.bytes);
         assert(strlen(f.name) == 11 && !strncmp(f.name, "LUT_", 4) && !strcmp(f.name + 7, ".CSV"));
@@ -138,6 +151,22 @@ static uint32_t answer_card(FxServiceReply *a) {
         books = number;
         book_open = 1;
         a->value[0] = 9;
+        return FX_OK;
+    }
+    if (keep_open) {
+        assert(f.handle == 11);
+        if (Q.arg[2] == FX_FILE_CLOSE) {
+            assert(Q.bytes == sizeof(f));
+            if (refused(OP_SAVE_CLOSE)) { if (fail_result != FX_BUSY) keep_open = 0; return fail_result; }
+            keep_open = 0;
+            return FX_OK;
+        }
+        assert(Q.arg[2] == FX_FILE_WRITE && f.bytes == 32 && Q.bytes == sizeof(f) + 32 && !kept_bytes);
+        if (refused(OP_SAVE_WRITE)) return fail_result;
+        kept_bytes = refused(OP_SAVE_SHORT) ? 16 : 32;
+        memcpy(kept_file, Q.data + sizeof(f), kept_bytes);
+        a->value[0] = kept_bytes;
+        ++keeps;
         return FX_OK;
     }
     assert(book_open && f.handle == 9);
@@ -249,7 +278,7 @@ static uint32_t answer(FxServiceReply *a) {
             return refused(OP_CLOSE_LUT) ? fail_result : FX_OK;
         }
         if (Q.arg[1] == FILES_TOKEN) { assert(files_bound); files_bound = 0; open_file = -1; return FX_OK; }
-        if (Q.arg[1] == CARD_TOKEN) { assert(card_bound); card_bound = book_open = 0; return FX_OK; }
+        if (Q.arg[1] == CARD_TOKEN) { assert(card_bound); card_bound = book_open = keep_open = 0; return FX_OK; }
         assert(Q.arg[1] == MENU_TOKEN && menu_bound);
         menu_bound = 0;
         return FX_OK;
@@ -318,13 +347,30 @@ static uint32_t answer(FxServiceReply *a) {
         assert(files_bound && Q.bytes == sizeof(f));
         memcpy(&f, Q.data, sizeof(f));
         if (Q.arg[2] == FX_FILE_OPEN) {
+            if (!strcmp(f.name, "COLORLUT.CFG")) {
+                assert(open_file < 0 && f.mode == FX_FILE_READ_ONLY);
+                if (refused(OP_KEPT_OPEN)) return fail_result;
+                if (card_is_out) return FX_IO;
+                if (!kept_bytes) return FX_EMPTY;
+                open_file = 99;
+                a->value[0] = 4;
+                return FX_OK;
+            }
             assert(open_file < 0 && (strcmp(f.name, "LUTS\\RECIPES.TXT") || !lut_bound) && f.mode == FX_FILE_READ_ONLY && memchr(f.name, 0, sizeof(f.name)));
             ++opens;
             if (refused(OP_OPEN)) return fail_result;
+            if (card_is_out) return FX_IO;
             for (unsigned i = 0; i < files_on_card; ++i) if (!strcmp(card[i].name, f.name)) open_file = (int)i;
             if (open_file < 0) return FX_EMPTY;
             file_at = 0;
             a->value[0] = 3;
+            return FX_OK;
+        }
+        if (open_file == 99) {
+            assert(f.handle == 4);
+            if (Q.arg[2] == FX_FILE_CLOSE) { open_file = -1; return FX_OK; }
+            if (refused(OP_KEPT_READ)) return fail_result;
+            memcpy(a->data, kept_file, a->bytes = kept_bytes);
             return FX_OK;
         }
         assert(open_file >= 0 && f.handle == 3);
@@ -372,6 +418,9 @@ static uint32_t answer(FxServiceReply *a) {
         assert(Q.bytes == sizeof(b));
         memcpy(&b, Q.data, sizeof(b));
         if (refused(OP_BEGIN)) return fail_result;
+        if (b.flags & COLOR_LUT_NEUTRAL && no_base) return no_base;
+        base_coming = b.flags & COLOR_LUT_NEUTRAL;
+        b.flags &= ~(uint32_t)COLOR_LUT_NEUTRAL;
         if (b.kind == COLOR_LUT_KIND_GRADE && no_grades) return no_grades;
         if (b.kind == COLOR_LUT_KIND_GRADE) {
             if (b.domain == COLOR_LUT_DOMAIN_LIVE && no_own) return no_own;
@@ -407,16 +456,18 @@ static uint32_t answer(FxServiceReply *a) {
         if (coming == COLOR_LUT_DOMAIN_LIVE) {
             memcpy(seen, table, sizeof(seen));
             has_seen = own_view = 1;
+            view_base = base_coming;
             ++previews;
             goto status;
         }
         memcpy(in_use, table, staged);
         use_bytes = staged;
         use_crc = c.crc32;
+        photo_base = base_coming;
         cam.active_grid = cam.kinds;
         cam.active_crc32 = c.crc32;
         ++commits;
-        if (use_bytes == 800) { memcpy(seen, in_use, sizeof(seen)); has_seen = 1; own_view = 0; }
+        if (use_bytes == 800) { memcpy(seen, in_use, sizeof(seen)); has_seen = 1; own_view = 0; view_base = base_coming; }
         else if (!own_view) nothing();
     } else if (Q.arg[2] == COLOR_LUT_LIVE) {
         ColorLutLive c;
@@ -481,6 +532,7 @@ static void start(void) {
     book = 0;
     book_size = card_bound = book_open = writes = books = recording = last_taken = log_asks = restores = no_log = switched = 0;
     last_photo = 0;
+    keep_open = keeps = card_is_out = no_base = photo_base = view_base = base_coming = 0;
     lut_bound = menu_bound = registered = files_bound = use_bytes = event_count = fail_op = commits = opens = 0;
     open_file = -1;
     waiting = 0;
@@ -528,7 +580,7 @@ static void fail(uint32_t op, uint32_t result, uint32_t times) { fail_op = op; f
 
 static void check_table(const LutRaw *base, const LutRaw *style, int shadow) {
     static uint8_t want[sizeof(table)];
-    const LutRecipe q = {.base = base, .style = style, .base_strength = 100, .style_strength = 50, .shadow = shadow};
+    const LutRecipe q = {.base = base, .style = style, .base_strength = 100, .style_strength = 50, .shadow = shadow, .keep = 25 * s.weaker};
     LutBake b;
     assert(lut_bake_begin(&b, &q) == LUT_OK);
     const uint32_t n = b.grid * b.grid * b.grid;
@@ -543,7 +595,7 @@ static ColorLutGrade grade_for(uint32_t recipe) {
     LutParser p;
     LutBake b;
     const Recipe *q = &s.recipes.item[recipe - 1];
-    LutRecipe r = {.base_strength = (uint32_t)q->strength[0], .style_strength = (uint32_t)q->strength[1], .shadow = q->shadow};
+    LutRecipe r = {.base_strength = (uint32_t)q->strength[0], .style_strength = (uint32_t)q->strength[1], .shadow = q->shadow, .keep = 25 * s.weaker};
     for (int k = 0; k < 2; ++k) if (q->file[k][0]) {
         uint32_t i = 0;
         while (strcmp(card[i].name + 5, q->file[k])) ++i;
@@ -566,6 +618,12 @@ static void sees_at(int from, uint32_t recipe) {
     if (!right) { printf("line %d: live view does not show recipe %u\n", from, recipe); assert(0); }
 }
 #define sees(recipe) sees_at(__LINE__, recipe)
+/* photos that are too fast for the table have the same recipe as the others, with live view and without */
+static void fast_photos_at(int from, uint32_t recipe) {
+    const ColorLutGrade want = grade_for(recipe);
+    if (!has_seen || memcmp(&want, seen, sizeof(want))) { printf("line %d: fast photos do not have recipe %u\n", from, recipe); assert(0); }
+}
+#define fast_photos(recipe) fast_photos_at(__LINE__, recipe)
 
 /* the usual mode: the recipe goes into the colour hardware, and live view comes with it */
 static void fast_mode(void) {
@@ -632,10 +690,11 @@ static void fast_mode(void) {
     assert(!view.on);
     pick(MODE_);
     expect(LIVE_, "  Live view: off");
-    assert(!view.on && !own_view);
+    assert(!view.on && own_view);               /* only for photos that are too fast for the table */
+    fast_photos(DARK);
     pick(MODE_);
     expect(LIVE_, "  Live view: off");
-    assert(!view.on && cam.active_grid == 1);
+    assert(!view.on && !own_view && cam.active_grid == 1);
     pick(LIVE_);
     sees(DARK);
     /* without a recipe */
@@ -762,7 +821,8 @@ static void fast_mode(void) {
     pick(1);
     assert(cam.active_grid == 1 && !view.on);
     pick(2);
-    assert(cam.active_grid == 17 && !view.on && !own_view);
+    assert(cam.active_grid == 17 && !view.on);
+    fast_photos(1);
 }
 
 /* the third row of the i menu: all of it goes through the requests of the module */
@@ -948,6 +1008,314 @@ static void by_itself(void) {
     assert(opens == 1 && commits == had && use_bytes);
     imenu_no = FX_ARGUMENT;
     while (files_on_card) { free(card[--files_on_card].data); card[files_on_card].data = 0; }     /* the others begin without */
+}
+
+/* ---- strength, Neutral, and what is kept on the card ---- */
+static void set_to(uint32_t row, uint32_t value) {
+    waiting = 0;
+    rows_[row].value = value;
+    events[event_count].row = row;
+    events[event_count++].value = value;
+}
+static void turn(uint32_t row, uint32_t value) { set_to(row, value); assert(!run()); }
+static void says(uint32_t row, const char *text) {
+    if (strcmp(row_text(row), text)) { printf("\"%s\", expected \"%s\"\n", row_text(row), text); assert(0); }
+}
+/* everything the camera has is that recipe, as strong and on the Picture Control that the rows say */
+static void all_of(uint32_t recipe) {
+    const uint32_t base = rows_[NEUTRAL].value ? COLOR_LUT_NEUTRAL : 0u;
+    assert(s.active == recipe && s.weaker == 3 - rows_[STRENGTH].value);
+    if (!recipe) { assert(!use_bytes && !has_seen); return; }
+    fast_photos(recipe);
+    assert(use_bytes && photo_base == base && view_base == base && view.on == s.live);
+    if (rows_[MODE].value) assert(use_bytes != 800 && own_view);
+    else check_grade(recipe);
+}
+/* the camera is switched off and on again */
+static void power(void) {
+    start();
+    usual();
+    imenu_no = FX_OK;
+    s.no_row = 0;
+    s.begun = 0;
+    s.started = api.time_ms;
+}
+static void settings(void) {
+    static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n[Dark]\nshadow=4\n";
+    enum { ONE_ = 1, BOTH, DARK };
+    static LutRaw one, two;
+    kept_bytes = 0;
+    put_file("RECIPES.TXT", list);
+    put_cube("ONE.CUBE", 17, 0.8);
+    put_cube("TWO.CUBE", 33, 0.5);
+    LutParser p;
+    for (int i = 0; i < 2; ++i) for (unsigned f = 0; f < files_on_card; ++f) if (!strcmp(card[f].name, i ? "LUTS\\TWO.CUBE" : "LUTS\\ONE.CUBE")) {
+        (void)lut_parse_begin(&p, i ? &two : &one);
+        (void)lut_parse_feed(&p, card[f].data, card[f].size);
+        assert(lut_parse_end(&p) == LUT_OK);
+    }
+    /* as it is delivered: all of the recipe, the user's Picture Control, Off after the start, and no file */
+    power();
+    says(STRENGTH, "Strength: 100%"); says(NEUTRAL, "Neutral base: off"); says(REMEMBER, "Remember filter: off");
+    rest(4000);
+    pick(ONE_);
+    all_of(ONE_);
+    rest(20000);
+    assert(!keeps && !card_bound);
+    const ColorLutGrade full = grade_for(ONE_);
+    power();
+    rest(20000);
+    assert(!s.active && !commits && shown_rows == 4);
+
+    /* the strength, in both modes and with live view on and off */
+    pick(BOTH);
+    for (uint32_t mode = 0; mode < 2; ++mode) for (uint32_t live = 0; live < 2; ++live) {
+        if (s.live != live) turn(LIVE_VIEW, live);
+        if (s.fast == mode) turn(MODE, mode);
+        for (uint32_t i = 0; i < 4; ++i) {
+            static const char *const text[] = {"Strength: 25%", "Strength: 50%", "Strength: 75%", "Strength: 100%"};
+            turn(STRENGTH, i);
+            says(STRENGTH, text[i]);
+            all_of(BOTH);
+            if (mode) check_table(&one, &two, 0);
+            pick(ONE_);
+            all_of(ONE_);
+            assert(!memcmp(seen, &full, sizeof(full)) == (i == 3));
+            if (mode) { check_table(&one, 0, 0); assert(use_bytes == 17 * 17 * 17 * 6); }
+            pick(BOTH);
+        }
+    }
+    /* only the last of several quick ones, and none at all when it is the same in the end */
+    const uint32_t had = commits;
+    set_to(STRENGTH, 2); set_to(STRENGTH, 1); set_to(STRENGTH, 0);
+    assert(!run() && commits == had + 1);
+    all_of(BOTH);
+    set_to(STRENGTH, 2); set_to(STRENGTH, 0);
+    assert(!run() && commits == had + 1);
+    /* while a recipe is loading: that recipe, as strong as it was set last */
+    for (uint32_t at = 0; at < 3; ++at) {
+        pick(DARK);
+        forget();
+        press(BOTH);
+        while (s.phase != (at == 0 ? READ : at == 1 ? FIT : CHUNK) || s.job != RECIPE) assert(!step() && steps < STEPS_MAX);
+        set_to(STRENGTH, at + 1);
+        assert(!run());
+        all_of(BOTH);
+        press(ONE_);
+        while (s.job != RECIPE) assert(!step());
+        set_to(NEUTRAL, !(at & 1));
+        assert(!run());
+        all_of(ONE_);
+    }
+    turn(STRENGTH, 3);
+
+    /* the Neutral Picture Control, in both modes; without a filter it is only remembered */
+    for (uint32_t mode = 0; mode < 2; ++mode) for (uint32_t on = 0; on < 2; ++on) {
+        if (s.fast == mode) turn(MODE, mode);
+        turn(NEUTRAL, !on);
+        all_of(ONE_);
+        turn(NEUTRAL, on);
+        says(NEUTRAL, on ? "Neutral base: on" : "Neutral base: off");
+        all_of(ONE_);
+        assert(!photo_base == !on);
+        pick(0);
+        const uint32_t before = commits;
+        turn(NEUTRAL, !on);
+        assert(commits == before && !lut_bound);
+        turn(NEUTRAL, on);
+        pick(ONE_);
+        all_of(ONE_);
+    }
+    /* a camera that cannot: the filter all the same */
+    static const uint32_t no[] = {FX_CAPABILITY, FX_ARGUMENT};
+    for (uint32_t i = 0; i < 2; ++i) for (uint32_t mode = 0; mode < 2; ++mode) {
+        if (s.fast == mode) turn(MODE, mode);
+        turn(NEUTRAL, 0);
+        no_base = no[i];
+        turn(NEUTRAL, 1);
+        says(NEUTRAL, "Neutral base: not here");
+        all_of(ONE_);
+        expect(ONE_, "* One");
+        pick(BOTH);
+        all_of(BOTH);
+        turn(NEUTRAL, 1);
+        says(NEUTRAL, "Neutral base: not here");
+        no_base = 0;
+        turn(NEUTRAL, 1);
+        says(NEUTRAL, "Neutral base: on");
+        all_of(BOTH);
+        assert(photo_base);
+        pick(ONE_);
+    }
+    turn(NEUTRAL, 0);
+
+    /* on the card, some time after the last change, and there after the next start. The filter only if that is wanted */
+    power();
+    kept_bytes = 0;
+    rest(4000);
+    pick(BOTH);
+    set_to(STRENGTH, 1);
+    rest(1000);
+    assert(!keeps);
+    rest(1500);
+    assert(keeps == 1 && kept_bytes == 32 && !card_bound && !keep_open);
+    turn(NEUTRAL, 1);
+    rest(5000);
+    assert(keeps == 2);
+    pick(ONE_);
+    rest(5000);
+    assert(keeps == 2);
+    power();
+    rest(6000);
+    says(STRENGTH, "Strength: 50%"); says(NEUTRAL, "Neutral base: on"); says(REMEMBER, "Remember filter: off");
+    assert(!s.active && !keeps && !lut_bound);
+    pick(ONE_);
+    all_of(ONE_);
+    turn(REMEMBER, 1);
+    rest(3000);
+    assert(keeps == 1);
+    for (uint32_t i = 0; i < 3; ++i) {
+        power();
+        rest(8000);
+        says(REMEMBER, "Remember filter: on");
+        expect(i == 0 ? ONE_ : i == 1 ? DARK : 0, i == 0 ? "* One" : i == 1 ? "* Dark" : "* Off");
+        all_of(i == 0 ? ONE_ : i == 1 ? DARK : 0);
+        assert(!keeps && commits == (i < 2));
+        pick(i == 0 ? DARK : 0);
+        rest(3000);
+        assert(keeps == (i < 2));
+    }
+    /* a new list: the same name, wherever it is now. Not there: Off, and there again later */
+    pick(DARK);
+    rest(3000);
+    put_file("RECIPES.TXT", "[Dark]\nshadow=2\n[One]\nbase=ONE.CUBE\n");
+    turn(LOAD, 0);
+    expect(1, "* Dark");
+    all_of(1);
+    put_file("RECIPES.TXT", "[One]\nbase=ONE.CUBE\n");
+    turn(LOAD, 0);
+    expect(0, "* Off");
+    put_file("RECIPES.TXT", list);
+    power();
+    rest(8000);
+    expect(DARK, "* Dark");
+    /* the user is faster than the start */
+    power();
+    press(1);
+    while (!s.recipes.count) assert(!step());
+    set_to(FILTER, ONE_);
+    while (s.old_list) assert(!step());
+    set_to(FILTER, BOTH);
+    assert(!run());
+    rest(8000);
+    expect(BOTH, "* Both");
+    power();
+    set_to(STRENGTH, 0);
+    rest(8000);
+    says(STRENGTH, "Strength: 25%");
+    /* no card at first: settings and list come together later */
+    turn(REMEMBER, 1);
+    pick(ONE_);
+    rest(3000);
+    power();
+    card_is_out = 1;
+    rest(START_MS + 1000);
+    card_is_out = 0;
+    assert(!s.active && !s.remember);
+    rest(8000);
+    says(STRENGTH, "Strength: 25%");
+    expect(ONE_, "* One");
+    all_of(ONE_);
+
+    /* a file that is not one of ours, or damaged, or cannot be read: as delivered, and the list is there all the same */
+    uint8_t good[32];
+    memcpy(good, kept_file, 32);
+    for (uint32_t i = 0; i < 40; ++i) {
+        memcpy(kept_file, good, 32);
+        kept_bytes = 32;
+        if (i < 32) kept_file[i] ^= 0x10;
+        else if (i == 32) kept_bytes = 16;
+        else if (i == 33) kept_bytes = 1;
+        else if (i < 37) z502_cfg_encode(kept_file, "COLORLUT.CFG", i == 34 ? 0x401 : i == 35 ? 5 : 1, 7, i == 36);
+        power();
+        if (i > 36) fail(i & 1 ? OP_KEPT_OPEN : OP_KEPT_READ, i == 39 ? FX_BOUNDS : FX_IO, 1);
+        rest(8000);
+        says(STRENGTH, "Strength: 100%"); says(REMEMBER, "Remember filter: off");
+        assert(!s.active && shown_rows == 4 && !files_bound && !keeps && !fail_times);
+    }
+    /* it cannot be written: the row says so, not for ever, and everything else works */
+    static const uint32_t at[] = {OP_SAVE_BIND, OP_SAVE_OPEN, OP_SAVE_WRITE, OP_SAVE_SHORT, OP_SAVE_CLOSE};
+    for (uint32_t i = 0; i < 5; ++i) for (uint32_t busy = 0; busy < 2; ++busy) {
+        if (busy && at[i] == OP_SAVE_SHORT) continue;
+        kept_bytes = 0;
+        power();
+        rest(8000);
+        fail(at[i], busy ? FX_BUSY : FX_IO, busy ? 20 : 2);
+        turn(REMEMBER, 1);
+        rest(9000);
+        assert(!fail_times && kept_bytes == 32 && !card_bound && !s.unkept);
+        says(REMEMBER, "Remember filter: on");
+        if (busy) continue;
+        fail(at[i], FX_IO, 1000);
+        turn(STRENGTH, 1);
+        rest(20000);
+        assert(fail_times == 1000 - SAVE_TRIES && !card_bound);
+        says(REMEMBER, "Remember filter: on, not saved");
+        pick(ONE_);
+        all_of(ONE_);
+        fail_times = 0;
+        turn(STRENGTH, 2);
+        rest(5000);
+        says(REMEMBER, "Remember filter: on");
+        power();
+        rest(8000);
+        all_of(ONE_);
+        says(STRENGTH, "Strength: 75%");
+    }
+    /* not while photos are taken */
+    power();
+    rest(8000);
+    pick(ONE_);
+    rest(5000);
+    keeps = 0;
+    turn(NEUTRAL, !s.neutral);
+    for (uint32_t i = 0; i < 40; ++i) { ++cam.applied; rest(200); }
+    assert(!keeps);
+    rest(6000);
+    assert(keeps == 1);
+
+    /* everything at any time: in the end the camera has what the rows say, and so it has after the next start */
+    uint32_t dice = 7;
+    kept_bytes = 0;
+    for (uint32_t i = 0; i < 60; ++i) {
+        power();
+        if (i & 1) s.made = 0;
+        rest(i % 4u ? 7000 : 100);
+        for (uint32_t k = 0; k < 12; ++k) {
+            dice = dice * 1103515245u + 12345u;
+            const uint32_t what = (dice >> 16) % 8u, to = (dice >> 20) % 4u;
+            if (event_count > 5) assert(!run());
+            if (what < 3) { if (s.recipes.count && !s.old_list) set_to(FILTER, to); }
+            else if (what == 3) set_to(STRENGTH, to);
+            else if (what == 4) set_to(NEUTRAL, to & 1u);
+            else if (what == 5) set_to(REMEMBER, to != 0);
+            else if (what == 6) set_to(MODE, to & 1u);
+            else set_to(LIVE_VIEW, to & 1u);
+            for (uint32_t n = (dice >> 8) % 300u; n; --n) assert(!step());
+        }
+        rest(12000);
+        for (const uint64_t end = api.time_ms + 20000u; s.unkept;) assert(!step() && api.time_ms < end);
+        assert(!run());
+        all_of(s.active);
+        const uint32_t was = s.active, weak = s.weaker, neutral = s.neutral, keep = s.remember;
+        assert(!s.unkept && !s.not_kept);
+        power();
+        rest(8000);
+        assert(s.weaker == weak && s.neutral == neutral && s.remember == keep && s.active == (keep ? was : 0));
+        all_of(s.active);
+    }
+    kept_bytes = 0;
+    imenu_no = FX_ARGUMENT;
 }
 
 static void shots(unsigned n, uint32_t every) { while (n--) { photo(); rest(every); } }
@@ -1231,14 +1599,16 @@ static void ready_before(void) {
         sees(exact[i]);
         assert(!run() && commits == before + 1 && previews == shown_ + 1 && s.active == exact[i] && use_bytes != 800);
     }
-    /* switched on with nothing ready; meanwhile another choice, or off again */
+    /* switched on with nothing ready, and the camera does not have it; meanwhile another choice, or off again */
     for (uint32_t how = 0; how < 6; ++how) {
         pick(7);
         pick(how & 1 ? 1 : 3);
         assert(!view.on);
         forget();
+        nothing();
+        s.previewed = 0;
         press(7);
-        while (s.job != SHOWING || s.phase != (how < 2 ? FIT : CHUNK)) assert(!step() && steps < STEPS_MAX);
+        while (event_count || !s.live || s.job != SHOWING || s.phase != (how < 2 ? FIT : CHUNK)) assert(!step() && steps < STEPS_MAX);
         const uint32_t other = how & 1 ? 2u : 5u;
         if (how < 4) press(other); else press(7);
         assert(!run() && s.job == IDLE);
@@ -1351,14 +1721,14 @@ static void ready_before(void) {
     pick(1);
     assert(cam.active_grid == 17);
     no_grades = 0;
-    /* the exact mode makes them ready too, but not without live view */
+    /* the exact mode makes them ready too, also without live view */
     for (uint32_t on = 0; on < 2; ++on) {
         start();
         s.live = on;
         s.made = 0;
         pick(1);
         rest(40000);
-        assert(s.ready[0] == (on ? IS_READY : NOT_READY_YET) && s.ready[4] == s.ready[0]);
+        assert(s.ready[0] == IS_READY && s.ready[4] == IS_READY);
     }
     /* the end while one is made ready */
     start();
@@ -1421,21 +1791,22 @@ int main(void) {
     assert(opens == 1);
     check_table(0, 0, -3);
     pick(ONE_);
-    assert(opens == 1 && commits == 5 && !view_asks);
+    assert(opens == 1 && commits == 5 && !view_asks && previews == 5);
+    fast_photos(ONE_);
 
     /* Live view: the recipe in use, and from then on each one, before its table */
     pick(LIVE_);
     expect(LIVE_, "  Live view: on");
     expect(ONE_, "* One");
     sees(ONE_);
-    assert(view_asks == 1 && previews == 1 && selected == ONE_ && commits == 5);
+    assert(view_asks == 1 && previews == 5 && selected == ONE_ && commits == 5);
     check_table(&one, 0, 0);
     press(BOTH);
-    while (previews == 1) assert(!step() && steps < STEPS_MAX);
+    while (previews == 5) assert(!step() && steps < STEPS_MAX);
     sees(BOTH);
     assert(commits == 5);
     check_table(&one, 0, 0);                    /* photos have the one before until the table is complete */
-    assert(!run() && commits == 6 && previews == 2);
+    assert(!run() && commits == 6 && previews == 6);
     check_table(&one, &two, 0);
     sees(BOTH);
     pick(TONES);
@@ -1443,12 +1814,13 @@ int main(void) {
     check_table(0, 0, -3);
     look_again();
     rest(20000);
-    assert(view.on && view_asks == 1 && previews == 3);
+    assert(view.on && view_asks == 1 && previews == 7);
     pick(LIVE_);
     expect(LIVE_, "  Live view: off");
     assert(!view.on && view_asks == 2 && lut_bound);
     pick(ONE_);
-    assert(!view.on && view_asks == 2 && previews == 3);
+    assert(!view.on && view_asks == 2 && previews == 8);
+    fast_photos(ONE_);
     /* without a recipe it is only remembered */
     pick(0);
     pick(LIVE_);
@@ -1465,8 +1837,35 @@ int main(void) {
         {OP_BEGIN, FX_CAPABILITY, "  Live view: not here"}, {OP_BEGIN, FX_STATE, "  Live view: not here"}, {OP_BEGIN, FX_ARGUMENT, "  Live view: not here"},
         {OP_BEGIN, FX_BUDGET, "  Live view: failed"}, {OP_BEGIN, FX_BUSY, "  Live view: busy"},
         {OP_CHUNK, FX_BOUNDS, "  Live view: failed"}, {OP_COMMIT, FX_INTEGRITY, "  Live view: failed"}, {OP_COMMIT, FX_BUSY, "  Live view: busy"}};
+    for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) {
+        /* while it is off, only fast photos are without: they get the table */
+        if (blind[i].op == OP_LIVE) continue;
+        for (int before = 0; before < 2; ++before) {
+            pick(0);
+            if (s.live) pick(LIVE_);
+            if (before) pick(TONES);            /* it is not to stay there */
+            fail(blind[i].op, blind[i].result, blind[i].result == FX_BUSY ? TRIES + 1 : 1);
+            pick(ONE_);
+            assert(!fail_times && !has_seen && !view.on);
+            expect(LIVE_, "  Live view: off");
+            expect(ONE_, "* One");
+            check_table(&one, 0, 0);
+            const uint32_t had = previews;
+            rest(3000);
+            assert(!has_seen && previews == had);
+            if (before) {
+                pick(BOTH);
+                if (blind[i].result != FX_CAPABILITY && blind[i].result != FX_STATE && blind[i].result != FX_ARGUMENT) { fast_photos(BOTH); continue; }
+                assert(!has_seen);              /* an older Port is not asked with each choice */
+            }
+            pick(LIVE_);
+            sees(before ? BOTH : ONE_);
+        }
+    }
     for (unsigned i = 0; i < sizeof(blind) / sizeof(*blind); ++i) for (int alone = 0; alone < 2; ++alone) {
+        if (alone && blind[i].op != OP_LIVE) continue;
         pick(0);
+        if (s.live != 1u) pick(LIVE_);
         if (alone) {                            /* switched on with a recipe in use, or on already */
             pick(LIVE_);
             pick(ONE_);
@@ -1855,7 +2254,10 @@ int main(void) {
             rest(300);
             for (int i = 0; i < 40; ++i) photo();
             press(LOG_);
-        } else press(BOTH);
+        } else {
+            press(BOTH);
+            if (at & 2) { set_to(REMEMBER, 1); rest(1450); }
+        }
         for (unsigned i = 0; i < at; ++i) assert(!step());
         const int opening = Q.arg[0] == FX_BIND_OPEN;
         api.event = FX_EVENT_STOP;
@@ -1874,10 +2276,12 @@ int main(void) {
     api.generation = 9;
     assert(fenestra_module_entry(&api.base) == 3);
     assert(fenestra_module_entry(0) == 1);
+    kept_bytes = 0;                             /* a new card: the settings of above are not on it */
     fast_mode();
     ready_before();
     logs();
     third_row();
+    settings();
     printf("%u requests\n", steps);
     return 0;
 }
