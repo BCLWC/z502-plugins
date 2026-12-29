@@ -1,12 +1,11 @@
 {
   "id": "colorlut",
   "feature": "z502.color_lut",
-  "version": "0.6.0",
+  "version": "0.2.0",
   "service": "camera.color.lut",
   "menu": "custom",
   "maintainers": ["@JackyHii"],
-  "sources": ["cube.c", "recipes.c", "log.c"],
+  "sources": ["cube.c", "recipes.c"],
   "simd_sources": ["grade_fit.c"],
-  "extra_services": ["z63.file", "card.files", "camera.imenu.row"],
-  "native_stack_bytes": 49152
+  "extra_services": ["z63.file"]
 }
