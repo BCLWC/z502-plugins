@@ -37,14 +37,12 @@
       "name": "color_lut",
       "id": "colorlut",
       "feature": "z502.color_lut",
-      "version": "0.6.0",
+      "version": "0.2.0",
       "menu": "custom",
       "required_services": [
         "z63.menu",
         "camera.color.lut",
-        "z63.file",
-        "card.files",
-        "camera.imenu.row"
+        "z63.file"
       ],
       "default_state": "disabled",
       "source_dir": "plugins/color_lut",
