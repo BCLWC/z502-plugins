@@ -23,6 +23,7 @@ enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE 
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
 enum { SETTLE_MS = 500 };                   /* settings are written this long after the last change: the camera may be switched off soon */
 enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, MODE_AT = 2u, MODES = 3u, WEAKER_AT = 8u };       /* the first word of the settings */
+enum { ON_NEUTRAL = 2u };                   /* flag of BEGIN, COLOR_LUT_NEUTRAL in newer SDKs. An older Port refuses it, and it is left out */
 enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
 /* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
  * beside the one in use first: then a choice needs neither the card nor the computation. READY_NEAR: how long it goes on
@@ -788,7 +789,7 @@ static void prepare_next(void) {
 }
 
 static uint32_t begin_flags(void) {
-    return (s.recipes.swap_chroma && !s.graded ? COLOR_LUT_SWAP_CHROMA : 0u) | (s.neutral && !s.no_neutral ? COLOR_LUT_NEUTRAL : 0u);
+    return (s.recipes.swap_chroma && !s.graded ? COLOR_LUT_SWAP_CHROMA : 0u) | (s.neutral && !s.no_neutral ? ON_NEUTRAL : 0u);
 }
 
 /* ---- requests ---- */
@@ -928,7 +929,7 @@ static void error(uint32_t result) {
         note = SWITCHED_OFF;
     }
     /* The same without the Neutral Picture Control: an older Port, or something else is at its places */
-    else if (s.phase == BEGIN && begin_flags() & COLOR_LUT_NEUTRAL && (result == FX_CAPABILITY || result == FX_ARGUMENT)) {
+    else if (s.phase == BEGIN && begin_flags() & ON_NEUTRAL && (result == FX_CAPABILITY || result == FX_ARGUMENT)) {
         s.no_neutral = 1u;
         return;
     }

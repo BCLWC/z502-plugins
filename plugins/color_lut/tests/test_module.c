@@ -418,9 +418,9 @@ static uint32_t answer(FxServiceReply *a) {
         assert(Q.bytes == sizeof(b));
         memcpy(&b, Q.data, sizeof(b));
         if (refused(OP_BEGIN)) return fail_result;
-        if (b.flags & COLOR_LUT_NEUTRAL && no_base) return no_base;
-        base_coming = b.flags & COLOR_LUT_NEUTRAL;
-        b.flags &= ~(uint32_t)COLOR_LUT_NEUTRAL;
+        if (b.flags & ON_NEUTRAL && no_base) return no_base;
+        base_coming = b.flags & ON_NEUTRAL;
+        b.flags &= ~(uint32_t)ON_NEUTRAL;
         if (b.kind == COLOR_LUT_KIND_GRADE && no_grades) return no_grades;
         if (b.kind == COLOR_LUT_KIND_GRADE) {
             if (b.domain == COLOR_LUT_DOMAIN_LIVE && no_own) return no_own;
@@ -1024,7 +1024,7 @@ static void says(uint32_t row, const char *text) {
 }
 /* everything the camera has is that recipe, as strong and on the Picture Control that the rows say */
 static void all_of(uint32_t recipe) {
-    const uint32_t base = rows_[NEUTRAL].value ? COLOR_LUT_NEUTRAL : 0u;
+    const uint32_t base = rows_[NEUTRAL].value ? ON_NEUTRAL : 0u;
     assert(s.active == recipe && s.weaker == 3 - rows_[STRENGTH].value);
     if (!recipe) { assert(!use_bytes && !has_seen); return; }
     fast_photos(recipe);
