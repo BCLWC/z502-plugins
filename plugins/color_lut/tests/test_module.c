@@ -1155,7 +1155,7 @@ static void settings(void) {
     rest(4000);
     pick(BOTH);
     set_to(STRENGTH, 1);
-    rest(1000);
+    rest(300);
     assert(!keeps);
     rest(1500);
     assert(keeps == 1 && kept_bytes == 32 && !card_bound && !keep_open);
@@ -1185,6 +1185,38 @@ static void settings(void) {
         rest(3000);
         assert(keeps == (i < 2));
     }
+    /* chosen in the i menu, where the user stays: kept before all the others are made ready, however far that is */
+    imenu_no = FX_OK;
+    for (idle_ms = 5; idle_ms < 60; idle_ms += 28) for (uint32_t mode = 0; mode < 2; ++mode) for (uint32_t at = 0; at < 6; ++at) {
+        power();
+        rest(8000);
+        if (s.fast == mode) turn(MODE, mode);
+        turn(REMEMBER, 1);
+        pick(ONE_);
+        rest(3000);
+        forget();
+        s.made = 0;
+        imenu_focus = FX_IMENU_ROW_FOCUS;
+        for (uint32_t n = 0; n < at * 40u; ++n) assert(!step());
+        const uint32_t had_kept = keeps, before = commits;
+        imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = DARK};
+        while (s.active != DARK || commits == before) assert(!step() && steps < STEPS_MAX);
+        forget();
+        for (const uint64_t end = api.time_ms + 1000u + 12u * idle_ms; keeps == had_kept || card_bound;) assert(!step() && api.time_ms < end);
+        assert(keeps == had_kept + 1);
+        imenu_focus = 0;
+        power();
+        rest(8000);
+        all_of(DARK);
+        turn(REMEMBER, 1);
+        pick(ONE_);
+        rest(3000);
+    }
+    idle_ms = 5;
+    power();
+    rest(8000);
+    pick(DARK);
+    rest(3000);
     /* a new list: the same name, wherever it is now. Not there: Off, and there again later */
     pick(DARK);
     rest(3000);
@@ -1344,6 +1376,38 @@ static void logs(void) {
     const uint32_t wrote = writes;
     rest(10000);
     assert(writes == wrote && !card_bound && !book_open);       /* nothing new, nothing to do */
+
+    /* the pauses of the camera: a round of the menu takes longer than the log may wait. Written all the same while it is on,
+     * and the rows go on */
+    for (idle_ms = 33; idle_ms < 200; idle_ms *= 2) {
+        start();
+        usual();
+        pick(1);                                /* the list */
+        pick(ONE_);
+        pick(LOG_);
+        rest(20u * idle_ms);
+        const uint32_t files = books;
+        shots(6, 100);
+        rest(3000u + 60u * idle_ms);
+        assert(books == files + 1 && s.log && recording && !card_bound && !unsaved() && s.now - s.watched < 2000u + 40u * idle_ms);
+        expect(LOG_, "  Log: on, 6 photos");
+        /* faster than the camera keeps them for a whole round: C30, each with its two small pictures. Nothing is lost */
+        for (uint64_t next_one = api.time_ms, until = next_one + 2600u; api.time_ms < until;) {
+            for (; next_one <= api.time_ms; next_one += 11) photo();
+            assert(!step());
+        }
+        rest(4000u + 60u * idle_ms);
+        assert(!s.lines.lost && !unsaved() && !strstr(book, "lost"));
+        assert(last_taken > 230 && entries() + 0u >= last_taken - 0u);
+    }
+    idle_ms = 5;
+    start();
+    usual();
+    pick(1);
+    pick(LOG_);
+    rest(1000);
+    shots(20, 100);
+    rest(4000);
 
     /* recipes, both modes, and off again without an end of the log */
     pick(ONE_);
@@ -2256,7 +2320,7 @@ int main(void) {
             press(LOG_);
         } else {
             press(BOTH);
-            if (at & 2) { set_to(REMEMBER, 1); rest(1450); }
+            if (at & 2) { set_to(REMEMBER, 1); rest(450); }
         }
         for (unsigned i = 0; i < at; ++i) assert(!step());
         const int opening = Q.arg[0] == FX_BIND_OPEN;

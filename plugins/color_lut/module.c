@@ -21,7 +21,7 @@
 enum { ROW_MS = 60, ROW_AGAIN_MS = 1000, LOOK_MS = 250, WATCH_MS = 1000, LOG_MS = 250, QUIET_MS = 3000 };     /* QUIET: nothing is written while photos are taken */
 enum { TRIES = 80, FILE_BYTES_MAX = 16u << 20, TEXT_BYTES_MAX = 64u << 10, NONE = UINT32_MAX };
 enum { LOG_FILES = 999, SAVE_TRIES = 3 };
-enum { SETTLE_MS = 1500 };                  /* settings are written this long after the last change */
+enum { SETTLE_MS = 500 };                   /* settings are written this long after the last change: the camera may be switched off soon */
 enum { STRENGTHS = 4, REMEMBERS = 1u, IS_NEUTRAL = 2u, WEAKER_AT = 8u };       /* the first word of the settings */
 enum { START_MS = 2000, START_TRIES = 3 };  /* the recipe list is read by itself after the start */
 /* The settings of a recipe are small. They are kept, and made for all recipes while there is nothing else to do, those
@@ -102,6 +102,7 @@ static struct {
     uint64_t imenu, rowed;                  /* the row of the i menu, and ms: its last answer */
     enum Rowing rowing;                     /* this request is one for the row. phase and job stay as they are */
     uint32_t no_row, row_shown, row_at, row_turn;
+    uint32_t log_turn;                      /* the log has just had its turn */
     uint32_t near_turn;                     /* the row has just had its turn while the user is on it */
     uint32_t lists, row_lists;              /* the number of the recipe list, and of the one in the i menu */
     enum Note row_note;                     /* what it says about "Off" */
@@ -462,8 +463,9 @@ static void recall(void) {
 }
 
 /* Not while photos are taken: the card is theirs. */
+static int keep_due(void) { return s.unkept && s.now - s.changed >= SETTLE_MS && !(s.shot && s.now - s.shot < QUIET_MS); }
 static int keep_next(void) {
-    if (!s.unkept || s.now - s.changed < SETTLE_MS || (s.shot && s.now - s.shot < QUIET_MS)) return 0;
+    if (!keep_due()) return 0;
     s.job = KEEPING;
     s.phase = SAVE_BIND;
     s.tries = 0;
@@ -607,11 +609,12 @@ static void turn_log(void) {
 
 /* What the log needs now, while there is nothing else to do. 0: nothing */
 static int log_next(void) {
-    if ((s.log && s.now - s.asked >= LOG_MS) || (!s.log && s.logging)) s.phase = s.service ? LOG : SERVICE;
-    else if (!unsaved()) return 0;
-    else if (s.no_card) { lut_log_drop(&s.lines); return 0; }
-    else if (s.log && s.now - s.grown < QUIET_MS) return 0;
-    else { s.wrong = LOG_FINE; s.phase = SAVE_BIND; }
+    const int ended = !s.log && !s.logging, quiet = s.log && s.asked > s.grown && s.now - s.grown >= QUIET_MS;
+    if (unsaved() && s.no_card && (ended || quiet)) { lut_log_drop(&s.lines); return 0; }
+    /* before the next question: that one is always due when a round of the menu takes longer than LOG_MS */
+    if (unsaved() && (ended || quiet)) { s.wrong = LOG_FINE; s.phase = SAVE_BIND; }
+    else if (!ended && (!s.log || s.now - s.asked >= LOG_MS)) s.phase = s.service ? LOG : SERVICE;
+    else return 0;
     s.job = LOGGING;
     s.tries = 0;
     return 1;
@@ -1037,7 +1040,9 @@ static void looked(void) {
     s.looked = s.now;
     if (s.want == CHOICE + REMEMBER) { turn_remember(); s.want = NONE; }
     if (s.job == MAKING || s.job == SHOWING) {
-        if (s.want == NONE || s.want == CHOICE + LOG_ROW) return;
+        /* one made ready beforehand can wait, the settings cannot: the user may switch off now */
+        const int waits = s.job == MAKING && keep_due();
+        if (!waits && (s.want == NONE || s.want == CHOICE + LOG_ROW)) return;
         if (s.job == MAKING && s.want == s.making) {               /* just this one: go on, now for the user */
             s.job = RECIPE;
             s.chosen = s.want;
@@ -1245,9 +1250,13 @@ static int consume(const FxServiceReply *reply) {
         if (s.want == NONE && s.row_shown && on_the_row()) {
             if (!s.near_turn && row_next()) { s.near_turn = 1u; return 1; }     /* and what may be chosen next is made between its questions */
             s.near_turn = 0;
-            if (make_next()) return 1;
+            if (keep_next() || make_next()) return 1;       /* the choice first: all the others take seconds */
         }
-        if (ask_next()) return 1;
+        if (ask_next()) {
+            /* a round takes seconds, and the camera keeps no more than one or two of C30 */
+            if (s.log && s.service && s.want == NONE && s.now - s.asked >= LOG_MS) { s.job = LOGGING; s.phase = LOG; }
+            return 1;
+        }
         if (s.want == NONE && load_at_start()) s.want = CHOICE + LOAD;
         /* only the last of several quick choices counts */
         if (s.want != NONE) {
@@ -1257,8 +1266,9 @@ static int consume(const FxServiceReply *reply) {
         }
         else if (show_rows()) return 1;
         else if (!s.row_turn && row_next()) { s.row_turn = 1u; return 1; }      /* then the others have their turn */
-        else if (keep_next() || log_next()) { s.row_turn = 0; return 1; }
+        else if (keep_next() || (!s.log_turn && log_next())) { s.row_turn = 0; s.log_turn = 1u; return 1; }
         else {
+            s.log_turn = 0;
             const uint64_t ago = s.active && s.service ? s.now - s.watched : 0u;
             if ((ago >= 5u * WATCH_MS || !make_next()) && ago >= WATCH_MS) { s.job = WATCH; s.phase = QUERY; }
         }
@@ -1460,7 +1470,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
         const int row = s.imenu && s.row_shown && !s.no_row;
         /* the five questions to the menu take longer than some steps of the computation: seldom, the row is enough */
         const uint32_t pause = s.phase == FIT && !alone ? READY_FIT_LOOK_MS : READY_LOOK_MS;
-        if (s.now - s.looked >= pause || (alone && !row)) s.looking = 1u;
+        if (s.now - s.looked >= pause || (alone && !row) || (s.job == MAKING && keep_due())) s.looking = 1u;
         else if (row && (alone || s.now - s.rowed >= ROW_MS)) s.rowing = ROW_ASK;
     }
     return submit(api) == FX_OK ? 0 : 6;
