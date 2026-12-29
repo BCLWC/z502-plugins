@@ -37,7 +37,9 @@ static double fit(LutRecipe q) {
         const float r = (float)(i / 81) / 8, g = (float)(i / 9 % 9) / 8, b = (float)(i % 9) / 8;
         V3 want, got, a, c;
         target(&bake, r, g, b, want);
-        forward(&fit_.best, r, g, b, got);
+        V3 in;
+        source(r, g, b, in);
+        forward(&fit_.best, in, got);
         oklab(want, a);
         oklab(got, c);
         sum += root((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]));
@@ -68,8 +70,109 @@ static void cube_of(int kind) {
     }
 }
 
+/* Photos of the camera: one setting each, a colour of the photo without a grade, and what came out. 2026-12-29 */
+enum { ALL_UP = 1, ALL_DOWN = 2, GREEN_UP = 5, G_FROM_B = 8, LESS = 10, TURNED = 11, SECTORS = 12, LIGHT_CB = 13 };
+static const uint8_t measured[][7] = {
+    {1, 92, 38, 120, 113, 59, 141},
+    {1, 193, 88, 117, 208, 108, 135},
+    {1, 199, 139, 55, 213, 156, 74},
+    {1, 83, 201, 63, 101, 215, 82},
+    {1, 53, 107, 93, 74, 128, 114},
+    {1, 33, 52, 124, 52, 72, 147},
+    {2, 203, 162, 238, 188, 147, 225},
+    {2, 193, 88, 117, 174, 65, 95},
+    {2, 202, 202, 120, 188, 190, 106},
+    {2, 83, 201, 63, 63, 186, 43},
+    {2, 125, 203, 153, 108, 190, 137},
+    {2, 33, 52, 124, 16, 35, 100},
+    {5, 179, 165, 240, 162, 191, 222},
+    {5, 193, 88, 117, 182, 118, 102},
+    {5, 202, 202, 120, 182, 220, 105},
+    {5, 128, 196, 110, 113, 214, 96},
+    {5, 53, 107, 93, 41, 136, 76},
+    {5, 33, 52, 124, 24, 85, 107},
+    {8, 179, 165, 240, 166, 181, 230},
+    {8, 193, 88, 117, 192, 90, 115},
+    {8, 199, 139, 55, 203, 125, 65},
+    {8, 86, 103, 46, 88, 90, 50},
+    {8, 53, 107, 93, 52, 106, 93},
+    {8, 33, 52, 124, 26, 72, 114},
+    {10, 179, 165, 240, 179, 169, 226},
+    {10, 193, 88, 117, 174, 96, 117},
+    {10, 199, 139, 55, 185, 142, 74},
+    {10, 86, 103, 46, 87, 100, 56},
+    {10, 53, 107, 93, 61, 103, 92},
+    {10, 36, 68, 121, 42, 66, 106},
+    {11, 179, 165, 240, 189, 162, 237},
+    {11, 193, 88, 117, 188, 93, 95},
+    {11, 202, 202, 120, 189, 209, 122},
+    {11, 83, 201, 63, 72, 204, 85},
+    {11, 53, 107, 93, 54, 105, 102},
+    {11, 36, 68, 121, 45, 63, 126},
+    {12, 49, 22, 128, 49, 21, 138},
+    {12, 193, 88, 117, 192, 88, 117},
+    {12, 199, 139, 55, 198, 140, 55},
+    {12, 86, 103, 46, 87, 99, 58},
+    {12, 53, 107, 93, 55, 105, 93},
+    {12, 36, 68, 121, 27, 72, 138},
+    {13, 92, 38, 120, 97, 44, 125},
+    {13, 193, 88, 117, 192, 88, 115},
+    {13, 202, 202, 120, 197, 197, 114},
+    {13, 86, 103, 46, 80, 98, 41},
+    {13, 53, 107, 93, 52, 107, 93},
+    {13, 33, 52, 124, 39, 59, 132},
+};
+static void setting(uint32_t i, ColorLutGrade *g) {
+    *g = (ColorLutGrade){.matrix = {1024, 0, 0, 0, 1024, 0, 0, 0, 1024}, .flags = COLOR_LUT_GRADE_VALID};
+    for (int k = 0; k < 3; ++k)
+        for (int n = 0; n < 65; ++n) {
+            const int v = (n == 64 ? 4095 : 64 * n) + (i == ALL_UP || (i == GREEN_UP && k == 1) ? 164 : i == ALL_DOWN ? -164 : 0);
+            g->curve[k][n] = (uint16_t)(v < 0 ? 0 : v > 4095 ? 4095 : v);
+        }
+    if (i == G_FROM_B) { g->matrix[4] = 768; g->matrix[5] = 256; }
+    for (int n = 0; n < 32; ++n) {
+        g->chroma[0][n] = g->chroma[3][n] = i == LESS ? 154 : i == TURNED ? 241 : i == SECTORS && n < 12 ? (n < 8 ? 128 : 384) : 256;
+        if (i == TURNED) { g->chroma[1][n] = -88; g->chroma[2][n] = 88; }
+        if (i == LIGHT_CB) g->chroma[4][n] = 64;
+    }
+}
+static void as_measured(void) {
+    double sum = 0, changed = 0, most = 0;
+    const int rows = (int)(sizeof(measured) / sizeof(*measured));
+    for (int i = 0; i < rows; ++i) {
+        const uint8_t *m = measured[i];
+        ColorLutGrade g;
+        V3 in, out;
+        setting(m[0], &g);
+        source((float)m[1] / 255.0f, (float)m[2] / 255.0f, (float)m[3] / 255.0f, in);
+        forward(&g, in, out);
+        for (int k = 0; k < 3; ++k) {
+            const double d = size(255.0f * out[k] - (float)m[4 + k]);
+            sum += d / 3 / rows;
+            changed += (double)abs(m[4 + k] - m[1 + k]) / 3 / rows;
+            if (d > most) most = d;
+        }
+    }
+    printf("photos of the camera: %.1f levels off, %.0f at most; the settings changed them by %.1f\n", sum, most, changed);
+    assert(sum < 2.5 && most < 16 && changed > 6);
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < 32; ++i) seen |= 1u << place(i);
+    assert(seen == UINT32_MAX);
+    /* nothing changes with a grade that says so */
+    ColorLutGrade g;
+    setting(0, &g);
+    for (int i = 0; i < 729; ++i) {
+        const V3 c = {(float)(i / 81) / 8, (float)(i / 9 % 9) / 8, (float)(i % 9) / 8};
+        V3 in, out;
+        source(c[0], c[1], c[2], in);
+        forward(&g, in, out);
+        for (int k = 0; k < 3; ++k) assert(size(out[k] - c[k]) < 0.02f);
+    }
+}
+
 int main(void) {
-    static const double limit[9] = {0.3, 1.6, 6, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};  /* 2: the hardware mixes linear light, a cube does not */
+    as_measured();
+    static const double limit[9] = {0.1, 1.3, 2, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
     for (int kind = 0; kind < 9; ++kind) {
         cube_of(kind);
         const double d = fit((LutRecipe){.base = &raw});

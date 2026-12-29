@@ -15,8 +15,8 @@ typedef struct {
     uint32_t prepared, seed, at, moved, part, way;  /* what comes next */
     float sum, diag[32], edge[32], rhs[3][32];      /* of the trial, as far as it is */
     float grey[FIT_GREYS][3];
-    struct { float r, g, b, w, y, u, v; } color[FIT_COLORS];
-    struct { float r, g, b, w, lab[3]; } test[FIT_TESTS];
+    struct { float in[3], w, y, u, v; } color[FIT_COLORS];
+    struct { float in[3], w, lab[3]; } test[FIT_TESTS];
 } GradeFit;
 
 /* Floating point, in a file of its own: call these only when the camera allows it (FX_SDK_SIMD). */
