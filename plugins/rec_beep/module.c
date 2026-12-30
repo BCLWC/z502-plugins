@@ -29,10 +29,13 @@
 #define RB_MAX_PCM     FX_Z502_REC_BEEP_MAX_PCM_BYTES
 #define RB_FRAMES_MAX  (RB_MAX_PCM / 4u)
 #define RB_WAV_CHUNK   512u
+#define RB_PCM_CHUNK   512u
+#define RB_PCM_BUF     2048u
 #define RB_MAX_SKIP    65536u
 
 _Static_assert(RB_ITEMS <= FX_Z63_MENU2_LIST_CHUNK, "rec_beep list fits one chunk");
 _Static_assert(sizeof(FxFileRequest) + RB_WAV_CHUNK <= FX_SERVICE_BYTES, "WAV read fits reply");
+_Static_assert(4u + RB_PCM_CHUNK <= FX_SERVICE_BYTES, "WAV stream chunk fits request");
 
 enum Phase {
     PH_MENU = 0u,
@@ -46,8 +49,10 @@ enum Phase {
     PH_SRV_CLOSE,
     PH_WAV_OPEN,
     PH_WAV_READ,
+    PH_WAV_BEGIN,
+    PH_WAV_CHUNK,
     PH_WAV_CLOSE,
-    PH_WAV_PUBLISH,
+    PH_WAV_COMMIT,
     PH_WAV_CLEAR,
     PH_CFG_BIND,
     PH_CFG_RD_OPEN,
@@ -73,7 +78,10 @@ typedef struct {
     int have_prev;
 } RbWav;
 
-static const char *const k_wav_names[2] = {"RECSTART.WAV", "RECSTOP.WAV"};
+static const char *const k_wav_names[2][2] = {
+    {"SND/RECSTART.WAV", "RECSTART.WAV"},
+    {"SND/RECSTOP.WAV",  "RECSTOP.WAV"},
+};
 
 static struct {
     FxSdkClient client;
@@ -87,19 +95,17 @@ static struct {
     uint64_t cfg_file;
     uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring;
     uint64_t wav_file;
-    uint32_t wav_slot, wav_loading;
+    uint32_t wav_slot, wav_try, wav_loading, wav_stream_open, wav_stream_fail;
+    uint32_t pcm_len, pcm_sending;
     RbWav wav;
-    uint8_t pcm[RB_MAX_PCM];
-} st = {
-    .volume = FX_Z502_REC_BEEP_VOL_DEFAULT,
-    .want_volume = FX_Z502_REC_BEEP_VOL_DEFAULT
-};
+} st;
+static uint8_t s_pcm_out[RB_PCM_BUF];
 
 static const char k_row_id[] = "z502_recbeep";
 static const uint16_t k_title_zh[FX_Z63_MENU2_TEXT_UTF16] = u"录像提示音";
 static const uint16_t k_title_en[FX_Z63_MENU2_TEXT_UTF16] = u"Video rec beep";
-static const uint16_t k_help_zh[FX_Z63_MENU2_HELP_UTF16] = u"内置或自定义WAV提示音(自动保存)";
-static const uint16_t k_help_en[FX_Z63_MENU2_HELP_UTF16] = u"Rec chimes or RECSTART/STOP.WAV";
+static const uint16_t k_help_zh[FX_Z63_MENU2_HELP_UTF16] = u"内置提示音或SND/RECSTART(STOP).WAV";
+static const uint16_t k_help_en[FX_Z63_MENU2_HELP_UTF16] = u"Chimes or SND/RECSTART(STOP).WAV";
 
 static const uint16_t k_mode_labels[4][FX_Z63_MENU2_LIST_LABEL_UTF16 - 2u] = {
     [FX_Z502_REC_BEEP_OFF]        = u"关闭",
@@ -147,6 +153,10 @@ static uint32_t le32(const uint8_t *p) { return le16(p) | (le16(p + 2u) << 16u);
 /* --- Streaming WAV -> 48 kHz 16-bit LE stereo PCM decoder --- */
 static void wav_reset(RbWav *w) {
     z502_cfg_zero(w, sizeof(*w));
+    st.pcm_len = 0u;
+    st.pcm_sending = 0u;
+    st.wav_stream_open = 0u;
+    st.wav_stream_fail = 0u;
     w->state = WS_RIFF;
     w->need = 12u;
 }
@@ -157,11 +167,12 @@ static void wav_emit(RbWav *w, int32_t l, int32_t r) {
     if (l < -32768) l = -32768;
     if (r > 32767) r = 32767;
     if (r < -32768) r = -32768;
-    uint8_t *d = st.pcm + w->out_bytes;
+    uint8_t *d = s_pcm_out + st.pcm_len;
     d[0] = (uint8_t)(l & 0xff);
     d[1] = (uint8_t)((l >> 8) & 0xff);
     d[2] = (uint8_t)(r & 0xff);
     d[3] = (uint8_t)((r >> 8) & 0xff);
+    st.pcm_len += 4u;
     w->out_bytes += 4u;
     w->out_frames += 1u;
 }
@@ -220,8 +231,15 @@ static uint32_t wav_want(const RbWav *w) {
         return w->skip_left < RB_WAV_CHUNK ? w->skip_left : RB_WAV_CHUNK;
     if (w->state == WS_DATA) {
         const uint32_t fb = w->channels * (w->bits / 8u);
-        const uint32_t left = w->data_left < RB_WAV_CHUNK ? w->data_left : RB_WAV_CHUNK;
-        return fb ? (left - (left % fb)) : 0u;
+        if (!fb) return 0u;
+        const uint32_t room_frames = (RB_PCM_BUF - st.pcm_len) / 4u;
+        if (room_frames < 32u) return 0u;
+        uint32_t max_in_frames = (uint32_t)(((uint64_t)(room_frames - 8u) * w->rate) / RB_RATE_HZ);
+        if (!max_in_frames) max_in_frames = 1u;
+        uint32_t cap = max_in_frames * fb;
+        if (cap > RB_WAV_CHUNK) cap = RB_WAV_CHUNK;
+        const uint32_t left = w->data_left < cap ? w->data_left : cap;
+        return left - (left % fb);
     }
     return 0u;
 }
@@ -380,10 +398,14 @@ static FxResult submit(const FxServiceModule *api) {
         FxFileRequest req;
         z502_cfg_zero(&req, sizeof(req));
         req.mode = FX_FILE_READ_ONLY;
-        z502_cfg_name(&req, k_wav_names[st.wav_slot & 1u]);
+        z502_cfg_name(&req, k_wav_names[st.wav_slot & 1u][st.wav_try & 1u]);
         return cfg_call(api, FX_FILE_OPEN, &req, sizeof(req));
     }
     case PH_WAV_READ: {
+        if (st.pcm_len >= RB_PCM_CHUNK) {
+            st.phase = st.wav_stream_open ? PH_WAV_CHUNK : PH_WAV_BEGIN;
+            return submit(api);
+        }
         FxFileRequest req;
         z502_cfg_zero(&req, sizeof(req));
         req.handle = st.wav_file;
@@ -391,6 +413,10 @@ static FxResult submit(const FxServiceModule *api) {
         if (req.bytes) return cfg_call(api, FX_FILE_READ, &req, sizeof(req));
         /* Less than one frame of the data chunk is left: what follows is not sound. */
         wav_finish(&st.wav);
+        if (st.pcm_len && st.wav.out_bytes >= 8u) {
+            st.phase = st.wav_stream_open ? PH_WAV_CHUNK : PH_WAV_BEGIN;
+            return submit(api);
+        }
         st.phase = PH_WAV_CLOSE;
     }
     /* fall through */
@@ -400,19 +426,25 @@ static FxResult submit(const FxServiceModule *api) {
         req.handle = st.wav_file;
         return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
     }
-    case PH_WAV_PUBLISH: {
-        const uint32_t aligned = st.wav.out_bytes & ~7u;
-        FxZ502RecBeepPublishWav p = {
-            .module_address = (uint64_t)(uintptr_t)st.pcm,
-            .slot = st.wav_slot & 1u,
-            .sample_rate_hz = RB_RATE_HZ,
-            .channels = 2u,
-            .bytes_per_frame = 4u,
-            .frame_count = aligned / 4u,
-            .pcm_bytes = aligned,
-        };
+    case PH_WAV_BEGIN: {
+        FxZ502RecBeepWavBegin beg = {st.wav_slot & 1u, RB_RATE_HZ, 2u, 4u};
         return fx_sdk_platform(&st.client, api, FX_BIND_CALL, st.service,
-                               FX_Z502_REC_BEEP_OP_PUBLISH_WAV, 0u, &p, sizeof(p));
+                               FX_Z502_REC_BEEP_OP_WAV_BEGIN, 0u, &beg, sizeof(beg));
+    }
+    case PH_WAV_CHUNK: {
+        uint8_t msg[4u + RB_PCM_CHUNK];
+        const uint32_t slot = st.wav_slot & 1u;
+        const uint32_t send = st.pcm_len > RB_PCM_CHUNK ? RB_PCM_CHUNK : st.pcm_len;
+        copy_mem(msg, &slot, 4u);
+        copy_mem(msg + 4u, s_pcm_out, send);
+        st.pcm_sending = send;
+        return fx_sdk_platform(&st.client, api, FX_BIND_CALL, st.service,
+                               FX_Z502_REC_BEEP_OP_WAV_CHUNK, 0u, msg, 4u + send);
+    }
+    case PH_WAV_COMMIT: {
+        FxZ502RecBeepClearWav c = {st.wav_slot & 1u, 0u};
+        return fx_sdk_platform(&st.client, api, FX_BIND_CALL, st.service,
+                               FX_Z502_REC_BEEP_OP_WAV_COMMIT, 0u, &c, sizeof(c));
     }
     case PH_WAV_CLEAR: {
         FxZ502RecBeepClearWav c = {st.wav_slot & 1u, 0u};
@@ -469,6 +501,7 @@ static FxResult submit(const FxServiceModule *api) {
 static void next_after_wav_slot(void) {
     if (st.wav_slot == 0u) {
         st.wav_slot = 1u;
+        st.wav_try = 0u;
         wav_reset(&st.wav);
         st.phase = st.cfg ? PH_WAV_OPEN : PH_WAV_CLEAR;
     } else {
@@ -481,6 +514,7 @@ static void start_srv_action(void) {
     if (st.want_tone == FX_Z502_REC_BEEP_TONE_CUSTOM && st.cfg) {
         st.wav_loading = 1u;
         st.wav_slot = 0u;
+        st.wav_try = 0u;
         wav_reset(&st.wav);
     } else {
         st.wav_loading = 0u;
@@ -628,6 +662,9 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
         if (reply->result == FX_OK && reply->value[0]) {
             st.wav_file = reply->value[0];
             st.phase = PH_WAV_READ;
+        } else if (st.wav_try == 0u) {
+            st.wav_try = 1u;
+            st.phase = PH_WAV_OPEN;
         } else {
             st.phase = PH_WAV_CLEAR;
         }
@@ -639,21 +676,68 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
             st.phase = PH_WAV_CLOSE;
         } else if (reply->bytes == 0u) {
             wav_finish(&st.wav);
-            st.phase = PH_WAV_CLOSE;
+            if (st.pcm_len && st.wav.out_bytes >= 8u)
+                st.phase = st.wav_stream_open ? PH_WAV_CHUNK : PH_WAV_BEGIN;
+            else
+                st.phase = PH_WAV_CLOSE;
         } else {
             wav_feed(&st.wav, reply->data, reply->bytes);
-            st.phase = (st.wav.state == WS_DONE || st.wav.state == WS_FAIL)
-                       ? PH_WAV_CLOSE : PH_WAV_READ;
+            if (st.wav.state == WS_FAIL) {
+                st.phase = PH_WAV_CLOSE;
+            } else if (st.pcm_len >= RB_PCM_CHUNK ||
+                       (st.wav.state == WS_DONE && st.pcm_len && st.wav.out_bytes >= 8u)) {
+                st.phase = st.wav_stream_open ? PH_WAV_CHUNK : PH_WAV_BEGIN;
+            } else if (st.wav.state == WS_DONE) {
+                st.phase = PH_WAV_CLOSE;
+            } else {
+                st.phase = PH_WAV_READ;
+            }
         }
+        return 1;
+    }
+    if (st.phase == PH_WAV_BEGIN) {
+        if (reply->result != FX_OK) {
+            st.wav_stream_fail = 1u;
+            st.phase = st.wav_file ? PH_WAV_CLOSE : PH_WAV_CLEAR;
+        } else {
+            st.wav_stream_open = 1u;
+            st.phase = PH_WAV_CHUNK;
+        }
+        return 1;
+    }
+    if (st.phase == PH_WAV_CHUNK) {
+        if (reply->result != FX_OK) {
+            st.wav_stream_open = 0u;
+            st.wav_stream_fail = 1u;
+            st.phase = st.wav_file ? PH_WAV_CLOSE : PH_WAV_CLEAR;
+            return 1;
+        }
+        if (st.pcm_sending < st.pcm_len) {
+            const uint32_t rem = st.pcm_len - st.pcm_sending;
+            for (uint32_t i = 0u; i < rem; ++i)
+                s_pcm_out[i] = s_pcm_out[st.pcm_sending + i];
+            st.pcm_len = rem;
+        } else {
+            st.pcm_len = 0u;
+        }
+        st.pcm_sending = 0u;
+        if (st.pcm_len >= RB_PCM_CHUNK || (st.wav.state == WS_DONE && st.pcm_len > 0u))
+            st.phase = PH_WAV_CHUNK;
+        else if (st.wav.state == WS_DONE)
+            st.phase = PH_WAV_CLOSE;
+        else
+            st.phase = PH_WAV_READ;
         return 1;
     }
     if (st.phase == PH_WAV_CLOSE) {
         st.wav_file = 0u;
         const uint32_t aligned = st.wav.out_bytes & ~7u;
-        st.phase = (st.wav.state == WS_DONE && aligned >= 8u) ? PH_WAV_PUBLISH : PH_WAV_CLEAR;
+        st.phase = (!st.wav_stream_fail && st.wav_stream_open && st.wav.state == WS_DONE && aligned >= 8u)
+                   ? PH_WAV_COMMIT : PH_WAV_CLEAR;
         return 1;
     }
-    if (st.phase == PH_WAV_PUBLISH || st.phase == PH_WAV_CLEAR) {
+    if (st.phase == PH_WAV_COMMIT || st.phase == PH_WAV_CLEAR) {
+        st.wav_stream_open = 0u;
         if (reply->result == FX_OK && reply->bytes == sizeof(FxZ502RecBeepStatus)) {
             FxZ502RecBeepStatus status;
             copy_mem(&status, reply->data, sizeof(status));
@@ -766,6 +850,8 @@ int fenestra_module_entry(const FxModuleServices *base) {
     if (!st.owner) {
         st.owner = api->owner;
         st.generation = api->generation;
+        if (!st.volume) st.volume = FX_Z502_REC_BEEP_VOL_DEFAULT;
+        if (!st.want_volume) st.want_volume = FX_Z502_REC_BEEP_VOL_DEFAULT;
     }
     if (api->owner != st.owner || api->generation != st.generation) return 3;
     if (api->event == FX_EVENT_STOP || st.stopping) return stop(api) == FX_OK ? 0 : 4;

@@ -234,7 +234,7 @@ static uint32_t busy_bind, busy_publish, busy_query, busy_preview, busy_volume;
 static uint32_t q_configured = 1u, q_allowed = 1u, q_selected = 1u, q_active = 1u;
 static uint32_t q_reason = WAVS_READY, q_play = WAVS_AT_ONCE, q_bytes = (uint32_t)sizeof(WavsStatus);
 static uint8_t got_pcm[FX_Z502_WAV_MAX_PCM_BYTES + 8];
-static uint32_t got_pcm_bytes;
+static uint32_t got_pcm_bytes, stream_bytes;
 static FxZ63WavPublish got_pub;
 
 /* Synthetic SHUTTR.CFG state. */
@@ -448,7 +448,41 @@ static void serve_until_poll(const char *service) {
             response(srv_dead, 0, 0, 0);
             step();
         } else if (Q.arg[0] == FX_BIND_CALL && Q.arg[1] == SERVICE_TOKEN) {
-            if (Q.arg[2] == FX_Z63_WAV_OP_PUBLISH) {
+            if (Q.arg[2] == FX_Z63_WAV_OP_STREAM_BEGIN) {
+                FxZ63WavStreamBegin beg;
+                assert(Q.bytes == sizeof(beg));
+                memcpy(&beg, Q.data, sizeof(beg));
+                assert(beg.preset == 1u && beg.sample_rate_hz == 48000u && beg.channels == 2u &&
+                       beg.bytes_per_frame == 4u && beg.reserved == 0u);
+                stream_bytes = 0u;
+                memset(&got_pub, 0, sizeof(got_pub));
+                got_pub.preset = beg.preset;
+                got_pub.sample_rate_hz = beg.sample_rate_hz;
+                got_pub.channels = beg.channels;
+                got_pub.bytes_per_frame = beg.bytes_per_frame;
+                got_pub.reserved = beg.play_mode;
+                response(FX_OK, 0, 0, 0);
+            } else if (Q.arg[2] == FX_Z63_WAV_OP_STREAM_CHUNK) {
+                assert(Q.bytes >= 4u && (Q.bytes & 3u) == 0u && stream_bytes + Q.bytes <= FX_Z502_WAV_MAX_PCM_BYTES);
+                memcpy(got_pcm + stream_bytes, Q.data, Q.bytes);
+                stream_bytes += Q.bytes;
+                response(FX_OK, 0, 0, 0);
+            } else if (Q.arg[2] == FX_Z63_WAV_OP_STREAM_COMMIT) {
+                ++publishes;
+                if (busy_publish) { --busy_publish; response(FX_BUSY, 0, 0, 0); }
+                else {
+                    assert(Q.bytes == 0u);
+                    if (srv_publish_rc == FX_OK) {
+                        uint32_t aligned = stream_bytes & ~7u;
+                        assert(aligned >= 8u && aligned <= FX_Z502_WAV_MAX_PCM_BYTES);
+                        got_pcm_bytes = aligned;
+                        got_pub.pcm_bytes = aligned;
+                        got_pub.frame_count = aligned / 4u;
+                        ++accepted;
+                    }
+                    response(srv_publish_rc, 0, 0, 0);
+                }
+            } else if (Q.arg[2] == FX_Z63_WAV_OP_PUBLISH) {
                 ++publishes;
                 if (busy_publish) { --busy_publish; response(FX_BUSY, 0, 0, 0); }
                 else {

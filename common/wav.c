@@ -22,6 +22,8 @@
 /* card.files FX_FILE_READ cap is FX_SERVICE_BYTES - sizeof(FxFileRequest) = 688 B.
  * 672 is <= 688 and an exact multiple of 2, 3, 4, 6, and 8 bytes/frame. */
 #define WAV_CHUNK 672u
+#define WAV_PCM_CHUNK 512u
+#define WAV_PCM_BUF 2048u
 #define WAV_MAX_SKIP 1048576u
 #define WAV_FRAMES_MAX (WAV_MAX_PCM / 4u)
 #define WAV_MAX_FILES 60u
@@ -63,7 +65,8 @@ enum Phase {
     PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_UPDATE, PH_POLL, PH_POLL_SILENT,
     PH_FILE_OPEN, PH_FILE_READ, PH_FILE_CLOSE,
-    PH_SRV_OPEN, PH_SRV_PUBLISH, PH_SRV_QUERY, PH_SRV_PREVIEW, PH_SRV_CLEAR, PH_SRV_CLOSE,
+    PH_SRV_OPEN, PH_SRV_STREAM_BEGIN, PH_SRV_STREAM_CHUNK, PH_SRV_STREAM_COMMIT,
+    PH_SRV_QUERY, PH_SRV_PREVIEW, PH_SRV_CLEAR, PH_SRV_CLOSE,
     PH_VOL_SET, PH_VOL_GET, PH_VOL_ROLLBACK, PH_VOL_PREVIEW,
     PH_SILENT_SET, PH_SILENT_GET, PH_SILENT_PREVIEW, PH_UPDATE_SILENT,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE
@@ -101,12 +104,13 @@ static struct {
     uint32_t silent_sound, silent_candidate, silent_failed, open_for_silent, close_for_silent;
     uint32_t lost, rebuilt, refresh_silent, silent_kept;
     uint32_t scan_dir_idx, list_offset, read_err;
+    uint32_t stream_open, open_for_stream, lost_close_file, fail_after_close, pcm_len, pcm_sending;
     enum VolumeJob volume_job;
     char names[WAV_MAX_FILES][WAV_NAME_CHARS + 1u];
     uint8_t dirs[WAV_MAX_FILES];  /* 0 = SND, 1 = SHUTTER_SOUND */
     Wav wav;
-    uint8_t pcm[WAV_MAX_PCM];
-} state = {.volume = FX_Z502_WAV_VOLUME_DEFAULT};
+} state;
+static uint8_t s_pcm_out[WAV_PCM_BUF];
 
 static void zero_bytes(void *dst, size_t n) {
     uint8_t *p = dst;
@@ -261,11 +265,12 @@ static void wav_emit(Wav *w, int32_t l, int32_t r) {
     if (l < -32768) l = -32768;
     if (r > 32767) r = 32767;
     if (r < -32768) r = -32768;
-    uint8_t *d = state.pcm + w->out_bytes;
+    uint8_t *d = s_pcm_out + state.pcm_len;
     d[0] = (uint8_t)(l & 0xff);
     d[1] = (uint8_t)((l >> 8) & 0xff);
     d[2] = (uint8_t)(r & 0xff);
     d[3] = (uint8_t)((r >> 8) & 0xff);
+    state.pcm_len += 4u;
     w->out_bytes += 4u;
     w->out_frames += 1u;
 }
@@ -316,6 +321,11 @@ static void wav_sample(Wav *w, const uint8_t *p, uint32_t fb) {
 
 static void wav_reset(Wav *w) {
     zero_bytes(w, sizeof(*w));
+    state.pcm_len = 0u;
+    state.pcm_sending = 0u;
+    state.stream_open = 0u;
+    state.open_for_stream = 0u;
+    state.fail_after_close = 0u;
     w->state = WS_RIFF;
     w->need = 12u;
 }
@@ -331,8 +341,15 @@ static uint32_t wav_want(const Wav *w) {
         return w->skip_left < WAV_CHUNK ? w->skip_left : WAV_CHUNK;
     case WS_DATA: {
         const uint32_t fb = w->frame_bytes;
-        const uint32_t left = w->data_left < WAV_CHUNK ? w->data_left : WAV_CHUNK;
-        return fb ? (left - left % fb) : 0u;
+        if (!fb) return 0u;
+        const uint32_t room_frames = (WAV_PCM_BUF - state.pcm_len) / 4u;
+        if (room_frames < 32u) return 0u;
+        uint32_t max_in_frames = (uint32_t)(((uint64_t)(room_frames - 8u) * w->rate) / WAV_RATE);
+        if (!max_in_frames) max_in_frames = 1u;
+        uint32_t cap = max_in_frames * fb;
+        if (cap > WAV_CHUNK) cap = WAV_CHUNK;
+        const uint32_t left = w->data_left < cap ? w->data_left : cap;
+        return left - left % fb;
     }
     default:
         return 0u;
@@ -618,7 +635,8 @@ static int service_lost(const FxServiceReply *reply) {
     if (reply->result != FX_STALE && reply->result != FX_INTERRUPTED) return 0;
     const int volume = state.phase == PH_VOL_SET || state.phase == PH_VOL_GET;
     const int silent = state.phase == PH_SILENT_SET || state.phase == PH_SILENT_GET;
-    const int load = state.phase == PH_SRV_PUBLISH || state.phase == PH_SRV_QUERY ||
+    const int load = state.phase == PH_SRV_STREAM_BEGIN || state.phase == PH_SRV_STREAM_CHUNK ||
+                     state.phase == PH_SRV_STREAM_COMMIT || state.phase == PH_SRV_QUERY ||
                      state.phase == PH_SRV_PREVIEW || (volume && state.volume_job == VOL_PUBLISH);
     if (!volume && !silent && !load && state.phase != PH_SRV_CLEAR && state.phase != PH_VOL_ROLLBACK &&
         state.phase != PH_VOL_PREVIEW && state.phase != PH_SILENT_PREVIEW) return 0;
@@ -636,9 +654,16 @@ static int service_lost(const FxServiceReply *reply) {
     state.active = 0u;
     state.silent_sound = 0u;
     state.restore_silent = 0u;
+    state.stream_open = 0u;
+    state.pcm_len = 0u;
     state.refresh_silent = 1u;
     state.lost = 1u;
-    state.phase = PH_SRV_CLOSE;
+    if (state.wav_file) {
+        state.lost_close_file = 1u;
+        state.phase = PH_FILE_CLOSE;
+    } else {
+        state.phase = PH_SRV_CLOSE;
+    }
     return 1;
 }
 
@@ -752,9 +777,21 @@ static FxResult submit(const FxServiceModule *api) {
         return cfg_call(api, FX_FILE_OPEN, 0u, &req, sizeof(req));
     }
     case PH_FILE_READ: {
+        if (state.pcm_len >= WAV_PCM_CHUNK) {
+            if (state.stream_open) state.phase = PH_SRV_STREAM_CHUNK;
+            else if (state.service) state.phase = PH_SRV_STREAM_BEGIN;
+            else { state.open_for_stream = 1u; state.phase = PH_SRV_OPEN; }
+            return submit(api);
+        }
         const uint32_t want = wav_want(&state.wav);
         if (!want) {
             wav_finish(&state.wav);
+            if (state.pcm_len && state.wav.out_bytes >= 8u) {
+                if (state.stream_open) state.phase = PH_SRV_STREAM_CHUNK;
+                else if (state.service) state.phase = PH_SRV_STREAM_BEGIN;
+                else { state.open_for_stream = 1u; state.phase = PH_SRV_OPEN; }
+                return submit(api);
+            }
             state.phase = PH_FILE_CLOSE;
         } else {
             FxFileRequest req;
@@ -773,21 +810,20 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case PH_SRV_OPEN:
         return fx_sdk_open(&state.client, api, plugin.service, plugin.version);
-    case PH_SRV_PUBLISH: {
-        const uint32_t bytes = state.wav.out_bytes & ~7u;
-        FxZ63WavPublish pub = {0};
-        pub.module_address = (uint64_t)(uintptr_t)&state.pcm[0];
-        pub.preset = 1u;
-        pub.sample_rate_hz = WAV_RATE;
-        pub.channels = 2u;
-        pub.bytes_per_frame = 4u;
-        pub.frame_count = bytes / 4u;
-        pub.duration_ms_floor = (uint32_t)((uint64_t)pub.frame_count * 1000u / WAV_RATE);
-        pub.pcm_bytes = bytes;
-        pub.reserved = WAVS_AT_ONCE;
+    case PH_SRV_STREAM_BEGIN: {
+        FxZ63WavStreamBegin beg = {1u, WAV_RATE, 2u, 4u, WAVS_AT_ONCE, 0u};
         return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.service,
-                               FX_Z63_WAV_OP_PUBLISH, 0, &pub, sizeof(pub));
+                               FX_Z63_WAV_OP_STREAM_BEGIN, 0, &beg, sizeof(beg));
     }
+    case PH_SRV_STREAM_CHUNK: {
+        const uint32_t send = state.pcm_len > WAV_PCM_CHUNK ? WAV_PCM_CHUNK : state.pcm_len;
+        state.pcm_sending = send;
+        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.service,
+                               FX_Z63_WAV_OP_STREAM_CHUNK, 0, s_pcm_out, send);
+    }
+    case PH_SRV_STREAM_COMMIT:
+        return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.service,
+                               FX_Z63_WAV_OP_STREAM_COMMIT, 0, 0, 0);
     case PH_SRV_QUERY:
         return fx_sdk_platform(&state.client, api, FX_BIND_CALL, state.service,
                                FX_Z63_WAV_OP_QUERY, 0, 0, 0);
@@ -1166,12 +1202,27 @@ static int consume(const FxServiceReply *reply) {
         if (reply->result == FX_OK && reply->bytes > FX_SERVICE_BYTES) return 0;
         if (reply->result == FX_OK && reply->bytes) {
             wav_feed(&state.wav, reply->data, reply->bytes);
-            if (state.wav.state == WS_DONE || state.wav.state == WS_FAIL) state.phase = PH_FILE_CLOSE;
+            if (state.wav.state == WS_FAIL) {
+                state.phase = PH_FILE_CLOSE;
+            } else if (state.pcm_len >= WAV_PCM_CHUNK ||
+                       (state.wav.state == WS_DONE && state.pcm_len && state.wav.out_bytes >= 8u)) {
+                if (state.stream_open) state.phase = PH_SRV_STREAM_CHUNK;
+                else if (state.service) state.phase = PH_SRV_STREAM_BEGIN;
+                else { state.open_for_stream = 1u; state.phase = PH_SRV_OPEN; }
+            } else if (state.wav.state == WS_DONE) {
+                state.phase = PH_FILE_CLOSE;
+            }
             return 1;
         }
-        if (reply->result == FX_OK && state.wav.state == WS_DATA && state.wav.out_bytes >= 8u)
+        if (reply->result == FX_OK && state.wav.state == WS_DATA && state.wav.out_bytes >= 8u) {
             wav_finish(&state.wav);
-        else {
+            if (state.pcm_len) {
+                if (state.stream_open) state.phase = PH_SRV_STREAM_CHUNK;
+                else if (state.service) state.phase = PH_SRV_STREAM_BEGIN;
+                else { state.open_for_stream = 1u; state.phase = PH_SRV_OPEN; }
+                return 1;
+            }
+        } else {
             if (reply->result != FX_OK) state.read_err = 1u;
             wav_fail(&state.wav);
         }
@@ -1179,11 +1230,18 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     case PH_FILE_CLOSE:
         state.wav_file = 0u;
-        if (state.wav.state == WS_DONE && state.wav.out_bytes >= 8u) {
+        if (state.lost_close_file) {
+            state.lost_close_file = 0u;
+            state.phase = PH_SRV_CLOSE;
+        } else if (state.fail_after_close) {
+            const uint32_t reason = state.fail_after_close;
+            state.fail_after_close = 0u;
+            load_failed(reason);
+        } else if (state.wav.state == WS_DONE && state.wav.out_bytes >= 8u && state.stream_open) {
             state.truncated = state.wav.truncated ? 1u : 0u;
             state.volume_job = VOL_PUBLISH;
             state.volume_candidate = state.volume;
-            state.phase = state.service ? PH_VOL_SET : PH_SRV_OPEN;
+            state.phase = PH_VOL_SET;
         } else {
             load_failed(state.read_err ? FAIL_READ : FAIL_FORMAT);
         }
@@ -1194,7 +1252,13 @@ static int consume(const FxServiceReply *reply) {
                 state.open_for_silent = 0u;
                 silent_failed_finish();
             } else {
-                load_failed(FAIL_SERVICE);
+                state.open_for_stream = 0u;
+                if (state.wav_file) {
+                    state.fail_after_close = FAIL_SERVICE;
+                    state.phase = PH_FILE_CLOSE;
+                } else {
+                    load_failed(FAIL_SERVICE);
+                }
             }
             return 1;
         }
@@ -1202,13 +1266,59 @@ static int consume(const FxServiceReply *reply) {
         if (state.open_for_silent) {
             state.open_for_silent = 0u;
             state.phase = PH_SILENT_SET;
+        } else if (state.open_for_stream) {
+            state.open_for_stream = 0u;
+            state.phase = PH_SRV_STREAM_BEGIN;
         } else {
             state.volume_job = VOL_PUBLISH;
             state.volume_candidate = state.volume;
             state.phase = PH_VOL_SET;
         }
         return 1;
-    case PH_SRV_PUBLISH:
+    case PH_SRV_STREAM_BEGIN:
+        if (reply->result != FX_OK) {
+            if (state.wav_file) {
+                state.fail_after_close = FAIL_SERVICE;
+                state.phase = PH_FILE_CLOSE;
+            } else {
+                load_failed(FAIL_SERVICE);
+            }
+            return 1;
+        }
+        state.stream_open = 1u;
+        state.phase = PH_SRV_STREAM_CHUNK;
+        return 1;
+    case PH_SRV_STREAM_CHUNK:
+        if (reply->result != FX_OK) {
+            state.stream_open = 0u;
+            if (state.wav_file) {
+                state.fail_after_close = FAIL_SERVICE;
+                state.phase = PH_FILE_CLOSE;
+            } else {
+                load_failed(FAIL_SERVICE);
+            }
+            return 1;
+        }
+        if (state.pcm_sending < state.pcm_len) {
+            const uint32_t rem = state.pcm_len - state.pcm_sending;
+            for (uint32_t i = 0u; i < rem; ++i)
+                s_pcm_out[i] = s_pcm_out[state.pcm_sending + i];
+            state.pcm_len = rem;
+        } else {
+            state.pcm_len = 0u;
+        }
+        state.pcm_sending = 0u;
+        if (state.pcm_len >= WAV_PCM_CHUNK ||
+            (state.wav.state == WS_DONE && state.pcm_len > 0u)) {
+            state.phase = PH_SRV_STREAM_CHUNK;
+        } else if (state.wav.state == WS_DONE) {
+            state.phase = PH_FILE_CLOSE;
+        } else {
+            state.phase = PH_FILE_READ;
+        }
+        return 1;
+    case PH_SRV_STREAM_COMMIT:
+        state.stream_open = 0u;
         if (reply->result != FX_OK) {
             load_failed(FAIL_SERVICE);
             return 1;
@@ -1268,7 +1378,7 @@ static int consume(const FxServiceReply *reply) {
                 state.cfg_tries = 0u;
                 state.phase = PH_VOL_PREVIEW;
             } else {
-                state.phase = PH_SRV_PUBLISH;
+                state.phase = PH_SRV_STREAM_COMMIT;
             }
             return 1;
         }
@@ -1359,6 +1469,7 @@ int fenestra_module_entry(const FxModuleServices *base) {
     if (!state.owner) {
         state.owner = api->owner;
         state.generation = api->generation;
+        if (!state.volume) state.volume = FX_Z502_WAV_VOLUME_DEFAULT;
     }
     if (api->owner != state.owner || api->generation != state.generation) return 3;
     if (api->event == FX_EVENT_STOP || state.stopping) return stop(api) == FX_OK ? 0 : 4;

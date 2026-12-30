@@ -16,7 +16,8 @@ static FxServiceModule api;
 static uint32_t srv_open_calls, srv_close_calls, cfg_calls, preview_calls, clear_calls, list_updates;
 static uint32_t pub_calls, clr_wav_calls;
 static uint32_t last_mode, last_tone, last_vol, last_preview_kind, last_list_sel, custom_mask;
-static uint32_t pub_bytes[2];
+static uint32_t pub_bytes[2], stream_acc[2];
+static uint8_t stream_pcm[2][4096];
 static FxResult inject_cfg_rc = FX_OK;
 static uint32_t inject_ready = 1u;
 static int queued_event_valid;
@@ -75,11 +76,11 @@ static void serve_cfg(uint32_t cmd) {
                 assert(f.mode == FX_FILE_WRITE_TRUNCATE);
                 open_kind = 1; cfg_len = 0u; rep.value[0] = UINT64_C(0x200000005);
             }
-        } else if (!strcmp(f.name, "RECSTART.WAV")) {
+        } else if (!strcmp(f.name, "SND/RECSTART.WAV") || !strcmp(f.name, "RECSTART.WAV")) {
             assert(f.mode == FX_FILE_READ_ONLY);
             if (!wav_start_len) rep.result = FX_EMPTY;
             else { open_kind = 2; wav_read_pos = 0u; rep.value[0] = UINT64_C(0x200000006); }
-        } else if (!strcmp(f.name, "RECSTOP.WAV")) {
+        } else if (!strcmp(f.name, "SND/RECSTOP.WAV") || !strcmp(f.name, "RECSTOP.WAV")) {
             assert(f.mode == FX_FILE_READ_ONLY);
             rep.result = FX_EMPTY; /* simulate missing RECSTOP.WAV -> fallback */
         } else {
@@ -199,6 +200,33 @@ static void answer_request(void) {
                 .ready = inject_ready, .mode = cfg.mode, .tone = cfg.tone,
                 .volume = cfg.volume, .custom_mask = custom_mask
             };
+            memcpy(rep.data, &status, sizeof(status));
+            rep.bytes = (uint32_t)sizeof(status);
+        } else if (sub == FX_Z502_REC_BEEP_OP_WAV_BEGIN) {
+            FxZ502RecBeepWavBegin b;
+            assert(req->bytes == sizeof(b));
+            memcpy(&b, req->data, sizeof(b));
+            assert(b.slot <= 1u && b.sample_rate_hz == 48000u && b.channels == 2u && b.bytes_per_frame == 4u);
+            stream_acc[b.slot] = 0u;
+        } else if (sub == FX_Z502_REC_BEEP_OP_WAV_CHUNK) {
+            uint32_t slot = 0u;
+            assert(req->bytes >= 8u && ((req->bytes - 4u) & 3u) == 0u);
+            memcpy(&slot, req->data, 4u);
+            assert(slot <= 1u && stream_acc[slot] + (req->bytes - 4u) <= FX_Z502_REC_BEEP_MAX_PCM_BYTES);
+            if (stream_acc[slot] + (req->bytes - 4u) <= sizeof(stream_pcm[0]))
+                memcpy(stream_pcm[slot] + stream_acc[slot], req->data + 4u, req->bytes - 4u);
+            stream_acc[slot] += req->bytes - 4u;
+        } else if (sub == FX_Z502_REC_BEEP_OP_WAV_COMMIT) {
+            FxZ502RecBeepClearWav c;
+            assert(req->bytes == sizeof(c));
+            memcpy(&c, req->data, sizeof(c));
+            assert(c.slot <= 1u && !c.reserved);
+            uint32_t aligned = stream_acc[c.slot] & ~7u;
+            assert(aligned >= 8u);
+            pub_bytes[c.slot] = aligned;
+            custom_mask |= 1u << c.slot;
+            ++pub_calls;
+            FxZ502RecBeepStatus status = {.ready = inject_ready, .custom_mask = custom_mask};
             memcpy(rep.data, &status, sizeof(status));
             rep.bytes = (uint32_t)sizeof(status);
         } else if (sub == FX_Z502_REC_BEEP_OP_PUBLISH_WAV) {
@@ -350,7 +378,7 @@ int main(void) {
             click(RB_ITEM_TONE);
             assert(last_tone == FX_Z502_REC_BEEP_TONE_CUSTOM && open_kind == 0);
             assert(pub_bytes[0] == (half_rate ? 128u : 64u));
-            for (uint32_t i = 0u; !half_rate && i < 64u; ++i) assert(st.pcm[i] == (uint8_t)(i + 1u));
+            for (uint32_t i = 0u; !half_rate && i < 64u; ++i) assert(stream_pcm[0][i] == (uint8_t)(i + 1u));
         }
     }
     return 0;
