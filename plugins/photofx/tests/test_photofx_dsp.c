@@ -1,6 +1,8 @@
-/* Portable pixel tests for PhotoFX v0.2.0 DSP (2-pass Optical Diffusion,
- * Multi-Scale Silver-Salt Grain, Anchor-Interpolated Light Leak, Quartz Date Stamp,
- * Vignette, Borders, and B&W Grain C-plane skip). */
+/* Portable pixel tests for PhotoFX v0.3.0 DSP:
+ * - Nikon Zf Twisted-Torus Silver-Halide Film Grain (3 sizes x 6 levels, Y-only, [32,223] knees)
+ * - 16x16 High-Resolution Optical Highlight Diffusion (Black Mist / HDF, shadow-clean)
+ * - Posture-Aware Quartz 7-Segment LED Date Stamp
+ * - Strip-height invariance across 1..32 rows & full-res 5568x3712 host benchmarks */
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -15,6 +17,7 @@
 enum { W = 192, H = 128, PITCH = W + 11, BYTES = PITCH * H };
 static uint8_t source_y[BYTES], source_c[BYTES], y[BYTES], c[BYTES], copy_y[BYTES], copy_c[BYTES];
 static PfxDsp state;
+static PfxGrainBakeScratch scratch;
 
 static void source(uint8_t luma)
 {
@@ -29,15 +32,15 @@ static void run_ex(PfxSettings options, uint32_t posture, uint32_t seed,
     memcpy(y, source_y, BYTES);
     memcpy(c, source_c, BYTES);
     memset(&state, 0xa5, sizeof state);
-    pfx_begin_ex(&state, W, H, posture, seed, options, dt);
+    pfx_begin_ex(&state, W, H, posture, seed, options, dt, &scratch);
     assert(state.width == W);
     if (pfx_needs_pass1(&state)) {
         uint32_t step = pfx_pass1_step(&state);
         assert(step > 0u);
-        uint8_t p1[PFX_ROWS * W];
-        for (uint32_t f = 0; f < H; ) {
+        uint8_t p1[PFX_ROWS_Y_ONLY * W];
+        for (uint32_t f = pfx_pass1_first(&state); f < H; ) {
             uint32_t max_s = (H - 1u - f) / step + 1u;
-            uint32_t cnt = max_s < PFX_ROWS ? max_s : PFX_ROWS;
+            uint32_t cnt = max_s < PFX_ROWS_Y_ONLY ? max_s : PFX_ROWS_Y_ONLY;
             for (uint32_t i = 0; i < cnt; ++i)
                 memcpy(p1 + i * W, y + (f + i * step) * PITCH, W);
             pfx_pass1_rows(&state, p1, f, cnt, step, W);
@@ -47,7 +50,7 @@ static void run_ex(PfxSettings options, uint32_t posture, uint32_t seed,
     }
     for (uint32_t j = 0; j < H; j += stripe) {
         uint32_t k = H - j < stripe ? H - j : stripe;
-        pfx_process(&state, y + j * PITCH, pfx_needs_chroma(&state) ? c + j * PITCH : 0, j, k, PITCH);
+        pfx_process(&state, y + j * PITCH, pfx_range_needs_chroma(&state, j, k) ? c + j * PITCH : 0, j, k, PITCH);
         assert(state.next == j + k);
     }
     for (uint32_t j = 0; j < H; ++j) {
@@ -67,165 +70,153 @@ static void stripes(void)
         source_y[i] = (uint8_t)(i * 37u + (i >> 11));
         source_c[i] = (uint8_t)(i * 51u);
     }
-    run((PfxSettings){0}, 0, 0, PFX_ROWS);
+    run((PfxSettings){.grain_size = PFX_GRAIN_MEDIUM}, 0, 0, PFX_ROWS_Y_ONLY);
     assert(!memcmp(y, source_y, BYTES) && !memcmp(c, source_c, BYTES));
 
+    /* All 3 effects strip-height invariant across 1..16 */
     const PfxSettings all = {
-        .grain = PFX_GRAIN_CNEG_HI,
-        .mist = PFX_MIST_HDF_HI,
-        .vignette = PFX_VIG_STRONG,
-        .border = PFX_BORDER_POLAROID,
-        .leak = PFX_LEAK_RETRO,
+        .grain_level = PFX_GRAIN_L5,
+        .grain_size = PFX_GRAIN_LARGE,
+        .mist = PFX_MIST_HDF_STRONG,
         .date = PFX_DATE_DATETIME
     };
     const PfxDateTime dt = {.year = 2026, .month = 12, .day = 29, .hour = 22, .minute = 35, .valid = 1};
-    run_ex(all, 2, 42, dt, PFX_ROWS);
+    run_ex(all, 2, 42, dt, PFX_ROWS_YC);
     memcpy(copy_y, y, BYTES);
     memcpy(copy_c, c, BYTES);
-    for (uint32_t stripe = 1; stripe < PFX_ROWS; ++stripe) {
+    for (uint32_t stripe = 1; stripe < PFX_ROWS_YC; ++stripe) {
         run_ex(all, 2, 42, dt, stripe);
         assert(!memcmp(y, copy_y, BYTES) && !memcmp(c, copy_c, BYTES));
+    }
+
+    /* Grain-only fast path strip-height invariant across 1..16 */
+    const PfxSettings grain_only = {.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM};
+    run(grain_only, 0, 99, PFX_ROWS_Y_ONLY);
+    memcpy(copy_y, y, BYTES);
+    assert(!memcmp(c, source_c, BYTES));
+    for (uint32_t stripe = 1; stripe < PFX_ROWS_Y_ONLY; stripe += 3) {
+        run(grain_only, 0, 99, stripe);
+        assert(!memcmp(y, copy_y, BYTES) && !memcmp(c, source_c, BYTES));
     }
 }
 
 static void diffusion(void)
 {
-    source(127);
-    run((PfxSettings){.mist = PFX_MIST_BLACK_100}, 0, 1, PFX_ROWS);
+    /* Skin-safe highlight thresholds: sunlit skin tones (<=150) untouched by HDF & Black Mist */
+    source(150);
+    run((PfxSettings){.mist = PFX_MIST_HDF_STRONG}, 0, 1, PFX_ROWS_YC);
+    assert(!memcmp(y, source_y, BYTES) && !memcmp(c, source_c, BYTES));
+    source(170);
+    run((PfxSettings){.mist = PFX_MIST_BLACK_STRONG}, 0, 1, PFX_ROWS_YC);
     assert(!memcmp(y, source_y, BYTES) && !memcmp(c, source_c, BYTES));
 
-    run((PfxSettings){.mist = PFX_MIST_WHITE_100}, 0, 1, PFX_ROWS);
-    assert(y[H / 2 * PITCH + W / 2] > 127u);
-
+    /* Small specular point light on dark background blooms monotonically */
     source(30);
     for (unsigned dy = 60; dy < 68; ++dy)
         for (unsigned dx = 92; dx < 100; ++dx)
             source_y[dy * PITCH + dx] = 255u;
 
-    unsigned prev = 30u;
-    for (uint32_t m = PFX_MIST_WHITE_25; m <= PFX_MIST_WHITE_100; ++m) {
-        run((PfxSettings){.mist = m}, 0, 1, PFX_ROWS);
-        unsigned ring = y[52 * PITCH + 96];
-        assert(ring > prev);
-        prev = ring;
-    }
+    run((PfxSettings){.mist = PFX_MIST_BLACK_SOFT}, 0, 1, PFX_ROWS_YC);
+    unsigned bm_soft = y[56 * PITCH + 96];
+    assert(bm_soft > 30u);
 
-    prev = 30u;
-    for (uint32_t m = PFX_MIST_BLACK_25; m <= PFX_MIST_BLACK_100; ++m) {
-        run((PfxSettings){.mist = m}, 0, 1, PFX_ROWS);
-        unsigned ring = y[52 * PITCH + 96];
-        assert(ring > prev);
-        prev = ring;
-    }
+    run((PfxSettings){.mist = PFX_MIST_BLACK_STRONG}, 0, 1, PFX_ROWS_YC);
+    unsigned bm_strong = y[56 * PITCH + 96];
+    assert(bm_strong > bm_soft);
 
-    prev = 30u;
-    unsigned far_ring = 30u;
-    for (uint32_t m = PFX_MIST_HDF_LO; m <= PFX_MIST_HDF_HI; ++m) {
-        run((PfxSettings){.mist = m}, 0, 1, PFX_ROWS);
-        unsigned ring = y[52 * PITCH + 96];
-        assert(ring > prev);
-        prev = ring;
-        far_ring = y[28 * PITCH + 96];
-    }
-    assert(far_ring > 30u);
+    run((PfxSettings){.mist = PFX_MIST_HDF_SOFT}, 0, 1, PFX_ROWS_YC);
+    unsigned hdf_soft = y[56 * PITCH + 96];
+    assert(hdf_soft > 30u);
+
+    run((PfxSettings){.mist = PFX_MIST_HDF_STRONG}, 0, 1, PFX_ROWS_YC);
+    unsigned hdf_strong = y[56 * PITCH + 96];
+    unsigned hdf_far = y[28 * PITCH + 96];
+    assert(hdf_strong > hdf_soft && hdf_far > 30u);
 }
 
 static void grain(void)
 {
     source(128);
     for (unsigned i = 0; i < W; ++i) {
-        source_y[i] = 0;
-        source_y[PITCH + i] = 255;
-        source_y[2 * PITCH + i] = 15;
+        source_y[i] = 0;           /* pure black: strictly invariant */
+        source_y[PITCH + i] = 255; /* pure white: strictly invariant */
+        source_y[2 * PITCH + i] = 10; /* deep shadow: attenuated by Zf knee */
     }
-    unsigned prev = 0;
-    for (uint32_t g = PFX_GRAIN_CNEG_LO; g <= PFX_GRAIN_CNEG_HI; ++g) {
-        run((PfxSettings){.grain = g}, 0, 7, PFX_ROWS);
-        assert(pfx_needs_chroma(&state) == 1);
-        assert(memcmp(c + 3 * PITCH, source_c + 3 * PITCH, W) != 0);
-        unsigned spread = 0, shadow = 0;
-        for (unsigned i = 0; i < W; ++i) {
-            int e = (int)y[2 * PITCH + i] - 15;
-            shadow += (unsigned)(e * e);
-        }
-        for (unsigned j = 3; j < H; ++j)
-            for (unsigned i = 0; i < W; ++i) {
-                int e = (int)y[j * PITCH + i] - 128;
-                spread += (unsigned)(e * e);
-            }
-        assert(spread > prev && spread > 5u * (H - 3u) * shadow);
-        assert(!memcmp(y, source_y, W));
-        assert(!memcmp(y + PITCH, source_y + PITCH, W));
-        prev = spread;
-    }
-    /* B&W grain skips chroma completely (c == NULL fast path) */
-    prev = 0;
-    for (uint32_t g = PFX_GRAIN_BW_LO; g <= PFX_GRAIN_BW_HI; ++g) {
-        run((PfxSettings){.grain = g}, 0, 7, PFX_ROWS);
-        assert(pfx_needs_chroma(&state) == 0);
-        assert(!memcmp(c, source_c, BYTES));
-        unsigned spread = 0;
-        for (unsigned j = 3; j < H; ++j)
-            for (unsigned i = 0; i < W; ++i) {
-                int e = (int)y[j * PITCH + i] - 128;
-                spread += (unsigned)(e * e);
-            }
-        assert(spread > prev);
-        prev = spread;
-    }
-}
+    for (uint32_t sz = PFX_GRAIN_SMALL; sz < PFX_GRAIN_SIZE_COUNT; ++sz) {
+        unsigned prev = 0;
+        for (uint32_t lvl = PFX_GRAIN_L1; lvl <= PFX_GRAIN_L6; ++lvl) {
+            run((PfxSettings){.grain_level = lvl, .grain_size = sz}, 0, 7, PFX_ROWS_Y_ONLY);
+            assert(pfx_needs_chroma(&state) == 0);
+            assert(!memcmp(c, source_c, BYTES));
+            assert(!memcmp(y, source_y, W));
+            assert(!memcmp(y + PITCH, source_y + PITCH, W));
 
-static void light_leak(void)
-{
-    source(90);
-    for (uint32_t lk = PFX_LEAK_SOFT; lk <= PFX_LEAK_RETRO; ++lk) {
-        run((PfxSettings){.leak = lk}, 0, 12345u, PFX_ROWS);
-        unsigned lifted = 0;
-        for (unsigned j = 0; j < H; ++j)
-            for (unsigned i = 0; i < W; ++i)
-                if (y[j * PITCH + i] > 95u) ++lifted;
-        assert(lifted > 200u);
+            unsigned mid_var = 0, sh_var = 0;
+            for (unsigned i = 0; i < W; ++i) {
+                int e = (int)y[2 * PITCH + i] - 10;
+                sh_var += (unsigned)(e * e);
+            }
+            for (unsigned j = 3; j < H; ++j)
+                for (unsigned i = 0; i < W; ++i) {
+                    int e = (int)y[j * PITCH + i] - 128;
+                    mid_var += (unsigned)(e * e);
+                }
+            assert(mid_var > prev);
+            assert(mid_var > 2u * (H - 3u) * sh_var);
+            prev = mid_var;
+        }
     }
-    run((PfxSettings){.leak = PFX_LEAK_HIGH}, 0, 111u, PFX_ROWS);
+
+    /* Cached tile reuse across shots with fresh per-shot torus shift */
+    memset(&state, 0, sizeof state);
+    source(128);
+    memcpy(y, source_y, BYTES);
+    pfx_begin(&state, W, H, 0, 101u, (PfxSettings){.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM}, &scratch);
+    assert(state.grain_baked_magic == PFX_FG_BAKED_MAGIC);
+    uint32_t key1 = state.grain_baked_key;
+    uint32_t ox1 = state.grain_ox, oy1 = state.grain_oy;
+    for (uint32_t j = 0; j < H; j += PFX_ROWS_Y_ONLY)
+        pfx_process(&state, y + j * PITCH, 0, j, H - j < PFX_ROWS_Y_ONLY ? H - j : PFX_ROWS_Y_ONLY, PITCH);
     memcpy(copy_y, y, BYTES);
-    run((PfxSettings){.leak = PFX_LEAK_HIGH}, 0, 111u, PFX_ROWS);
-    assert(!memcmp(copy_y, y, BYTES));
-    run((PfxSettings){.leak = PFX_LEAK_HIGH}, 0, 99999u, PFX_ROWS);
+
+    memcpy(y, source_y, BYTES);
+    pfx_begin(&state, W, H, 0, 202u, (PfxSettings){.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM}, 0);
+    assert(state.grain_baked_key == key1 && (state.grain_ox != ox1 || state.grain_oy != oy1));
+    for (uint32_t j = 0; j < H; j += PFX_ROWS_Y_ONLY)
+        pfx_process(&state, y + j * PITCH, 0, j, H - j < PFX_ROWS_Y_ONLY ? H - j : PFX_ROWS_Y_ONLY, PITCH);
     assert(memcmp(copy_y, y, BYTES) != 0);
 }
 
 static void date_stamp(void)
 {
     source(40);
-    run_ex((PfxSettings){.date = PFX_DATE_YYMMDD}, 0, 1, (PfxDateTime){.valid = 0}, PFX_ROWS);
+    run_ex((PfxSettings){.date = PFX_DATE_YYMMDD}, 0, 1, (PfxDateTime){.valid = 0}, PFX_ROWS_Y_ONLY);
     assert(!memcmp(y, source_y, BYTES) && !memcmp(c, source_c, BYTES));
 
     const PfxDateTime dt = {.year = 2026, .month = 12, .day = 29, .hour = 14, .minute = 35, .valid = 1};
     for (uint32_t d = PFX_DATE_YYMMDD; d <= PFX_DATE_DATETIME; ++d) {
-        run_ex((PfxSettings){.date = d}, 0, 1, dt, PFX_ROWS);
+        run_ex((PfxSettings){.date = d}, 0, 1, dt, PFX_ROWS_YC);
         unsigned bright = 0;
         for (unsigned j = H / 2; j < H; ++j)
             for (unsigned i = W / 2; i < W; ++i)
                 if (y[j * PITCH + i] > 200u && c[j * PITCH + i + (i & 1 ? 0 : 1)] > 190u) ++bright;
         assert(bright > 5u);
     }
+
     enum { DW = 320, DH = 240 };
     static uint8_t dy[DW * DH], dc[DW * DH];
     for (uint32_t pose = 0; pose < 4u; ++pose) {
         memset(dy, 40, sizeof dy);
         memset(dc, 128, sizeof dc);
-        pfx_begin_ex(&state, DW, DH, pose, 1,
-                     (PfxSettings){.date = PFX_DATE_YYMMDD, .border = PFX_BORDER_POLAROID}, dt);
+        pfx_begin_ex(&state, DW, DH, pose, 1, (PfxSettings){.date = PFX_DATE_YYMMDD}, dt, &scratch);
         assert(state.stamp_on);
-        for (uint32_t row = 0; row < DH; row += PFX_ROWS) {
-            uint32_t k = DH - row < PFX_ROWS ? DH - row : PFX_ROWS;
+        for (uint32_t row = 0; row < DH; row += PFX_ROWS_YC) {
+            uint32_t k = DH - row < PFX_ROWS_YC ? DH - row : PFX_ROWS_YC;
             pfx_process(&state, dy + row * DW, dc + row * DW, row, k, DW);
         }
-        assert(state.stamp_x0 >= state.left && state.stamp_x1 <= state.right);
-        assert(state.stamp_y0 >= state.top && state.stamp_y1 <= state.bottom);
         unsigned inside = 0, outside = 0;
-        for (unsigned j = state.top; j < state.bottom; ++j) {
-            for (unsigned i = state.left; i < state.right; ++i) {
+        for (unsigned j = 0; j < DH; ++j) {
+            for (unsigned i = 0; i < DW; ++i) {
                 if (dy[j * DW + i] > 180u) {
                     int in_box = (i >= state.stamp_x0 && i < state.stamp_x1 &&
                                   j >= state.stamp_y0 && j < state.stamp_y1);
@@ -233,124 +224,158 @@ static void date_stamp(void)
                 }
             }
         }
-        if (pose == 0u) assert(state.right - state.stamp_x1 < state.stamp_x0 - state.left &&
-                               state.bottom - state.stamp_y1 < state.stamp_y0 - state.top);
-        if (pose == 1u) assert(state.stamp_x0 - state.left < state.right - state.stamp_x1 &&
-                               state.bottom - state.stamp_y1 < state.stamp_y0 - state.top);
-        if (pose == 2u) assert(state.right - state.stamp_x1 < state.stamp_x0 - state.left &&
-                               state.stamp_y0 - state.top < state.bottom - state.stamp_y1);
-        if (pose == 3u) assert(state.stamp_x0 - state.left < state.right - state.stamp_x1 &&
-                               state.stamp_y0 - state.top < state.bottom - state.stamp_y1);
+        if (pose == 0u) assert(DW - state.stamp_x1 < state.stamp_x0 && DH - state.stamp_y1 < state.stamp_y0);
+        if (pose == 1u) assert(state.stamp_x0 < DW - state.stamp_x1 && DH - state.stamp_y1 < state.stamp_y0);
+        if (pose == 2u) assert(DW - state.stamp_x1 < state.stamp_x0 && state.stamp_y0 < DH - state.stamp_y1);
+        if (pose == 3u) assert(state.stamp_x0 < DW - state.stamp_x1 && state.stamp_y0 < DH - state.stamp_y1);
         assert(inside > 10u && outside == 0u);
     }
 }
 
-static void vignette(void)
-{
-    source(170);
-    run((PfxSettings){.vignette = PFX_VIG_MILD}, 0, 0, PFX_ROWS);
-    unsigned corner = y[0];
-    assert(corner < 170u);
-    run((PfxSettings){.vignette = PFX_VIG_STRONG}, 0, 0, PFX_ROWS);
-    assert(y[0] < corner && y[W / 2] > y[0] && y[W / 2] < 170);
-    assert(y[(H / 2) * PITCH + W / 2] == 170 && c[0] > 79 && c[1] < 177);
-    for (unsigned j = 0; j < H; ++j)
-        for (unsigned i = 0; i < W; ++i) {
-            assert(y[j * PITCH + i] == y[j * PITCH + W - 1u - i]);
-            assert(y[j * PITCH + i] == y[(H - 1u - j) * PITCH + i]);
-        }
-}
-
-static void borders(void)
-{
-    const uint32_t poses[] = {0, 1, 2, 3, 255};
-    source(103);
-    for (uint32_t i = 0; i < sizeof poses / sizeof poses[0]; ++i) {
-        run((PfxSettings){.border = PFX_BORDER_POLAROID}, poses[i], 1, 5);
-        for (unsigned j = 0; j < H; ++j) {
-            for (unsigned x = 0; x < W; ++x) {
-                unsigned left = i == 1 ? 20u : 6u;
-                unsigned right = i == 2 ? 20u : 6u;
-                unsigned top = i == 3 ? 20u : 6u;
-                unsigned bottom = i == 0 || i == 4 ? 20u : 6u;
-                int border = x < left || x >= W - right || j < top || j >= H - bottom;
-                unsigned at = j * PITCH + x;
-                assert(y[at] == (border ? 248 : 103));
-                assert(c[at] == (border ? 128 : source_c[at]));
-            }
-        }
-    }
-    run((PfxSettings){.border = PFX_BORDER_BLACK}, 1, 0, 2);
-    assert(y[0] == 12 && c[0] == 128 && c[1] == 128);
-    assert(y[2u * PITCH + 2u] == 103);
-}
-
 static void bounds(void)
 {
-    const PfxSettings all = {3, 9, 2, 2, 4, 4};
-    uint8_t tiny[2] = {1, 2}, tiny_c[2] = {3, 4};
-    pfx_begin(&state, 3, 1, 0, 1, all);
+    const PfxSettings all = {PFX_GRAIN_L3, PFX_GRAIN_MEDIUM, PFX_MIST_HDF_SOFT, PFX_DATE_YYMMDD};
+    uint8_t tiny[2] = {120, 120}, tiny_c[2] = {128, 128};
+    pfx_begin(&state, 3, 1, 0, 1, all, &scratch);
     pfx_process(&state, tiny, tiny_c, 0, 1, 2);
-    assert(!state.width && tiny[0] == 1);
-    pfx_begin(&state, PFX_WIDTH + 2u, 1, 0, 1, all);
+    assert(!state.width && tiny[0] == 120);
+    pfx_begin(&state, PFX_WIDTH + 2u, 1, 0, 1, all, &scratch);
     assert(!state.width);
-    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.mist = PFX_MIST_COUNT});
+    pfx_begin(&state, 2, PFX_MAX_HEIGHT + 1u, 0, 1, all, &scratch);
     assert(!state.width);
-    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.grain = PFX_GRAIN_COUNT});
+    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.grain_level = PFX_GRAIN_LEVEL_COUNT}, &scratch);
     assert(!state.width);
-    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.leak = PFX_LEAK_COUNT});
+    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.grain_size = PFX_GRAIN_SIZE_COUNT}, &scratch);
     assert(!state.width);
-    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.date = PFX_DATE_COUNT});
+    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.mist = PFX_MIST_COUNT}, &scratch);
     assert(!state.width);
-    pfx_begin(&state, 2, 1, 0, 1, all);
+    pfx_begin(&state, 2, 1, 0, 1, (PfxSettings){.date = PFX_DATE_COUNT}, &scratch);
+    assert(!state.width);
+
+    pfx_begin(&state, 2, 1, 0, 1, all, &scratch);
     pfx_process(&state, tiny, tiny_c, 1, 1, 2);
     pfx_process(&state, tiny, tiny_c, 0, 2, 2);
     pfx_process(&state, tiny, tiny_c, 0, 1, 1);
     pfx_process(&state, tiny, tiny_c, 0, 1, UINT32_MAX);
     pfx_process(&state, tiny, tiny_c, 0, 0, 2);
-    pfx_process(&state, tiny, 0, 0, 1, 2); /* rejected when chroma needed */
-    assert(!state.next && tiny[0] == 1 && tiny_c[1] == 4);
-    pfx_process(&state, tiny, tiny_c, 0, 1, 2);
-    assert(state.next == 1u && tiny[0] == 248 && tiny[1] == 248 && tiny_c[1] == 128);
-    static uint8_t wide[PFX_WIDTH * 3u], color[PFX_WIDTH * 3u];
-    pfx_begin(&state, PFX_WIDTH, 3, 0, 1, all);
-    pfx_process(&state, wide, color, 0, 3, PFX_WIDTH);
-    assert(state.next == 3u && color[sizeof color - 1u] == 128u);
+    assert(!state.next && tiny[0] == 120 && tiny_c[1] == 128);
+    pfx_process(&state, tiny, 0, 0, 1, 2); /* Y-only allowed when stamp_on == 0! */
+    assert(state.next == 1u);
+
+    /* Reject c == NULL when row overlaps an active Date Stamp */
+    const PfxDateTime dt_ok = {.year = 2026, .month = 12, .day = 30, .valid = 1};
+    pfx_begin_ex(&state, 320u, 240u, 0u, 1u, (PfxSettings){.date = PFX_DATE_YYMMDD}, dt_ok, &scratch);
+    assert(state.stamp_on && pfx_range_needs_chroma(&state, state.stamp_y0, 1u) == 1);
+    state.next = state.stamp_y0;
+    pfx_process(&state, source_y, 0, state.stamp_y0, 1u, 320u);
+    assert(state.next == state.stamp_y0);
+
+    /* Tall portrait image (width < 1024, height > 2104) uses 16x16 grid without overflowing gh */
+    pfx_begin(&state, 960u, 2200u, 1u, 1u, (PfxSettings){.mist = PFX_MIST_HDF_STRONG}, &scratch);
+    assert(state.width == 960u && state.cell_shift == 4u &&
+           state.gw <= PFX_MAX_GW && state.gh <= PFX_MAX_GH && !pfx_is_noop(&state));
+
+    /* Date-only with invalid RTC reports pfx_is_noop() == 1 */
+    pfx_begin_ex(&state, 320u, 240u, 0u, 1u, (PfxSettings){.date = PFX_DATE_YYMMDD},
+                 (PfxDateTime){.valid = 0}, &scratch);
+    assert(state.width == 320u && pfx_is_noop(&state) == 1);
+    pfx_begin_ex(&state, 320u, 240u, 0u, 1u, (PfxSettings){.date = PFX_DATE_YYMMDD},
+                 (PfxDateTime){.year = 2026, .month = 12, .day = 30, .valid = 1}, &scratch);
+    assert(state.width == 320u && pfx_is_noop(&state) == 0);
 }
 
 static void bench_full_res(void)
 {
     enum { FW = 5568, FH = 3712 };
-    static uint8_t by[PFX_ROWS * FW], bc[PFX_ROWS * FW];
-    memset(by, 140, sizeof by);
-    memset(bc, 128, sizeof bc);
+    static uint8_t strip[PFX_ROWS_Y_ONLY * FW];
+    memset(strip, 140, sizeof strip);
+    memset(&state, 0, sizeof state);
+
+    /* Benchmark 1: Grain-only (cached tile + 16-row Y-only fast path) */
+    const PfxSettings grain_only = {.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM};
+    pfx_begin(&state, FW, FH, 0, 1, grain_only, &scratch); /* warm bake */
+    clock_t g0 = clock();
+    pfx_begin(&state, FW, FH, 0, 2, grain_only, &scratch);
+    for (uint32_t f = 0; f < FH; f += PFX_ROWS_Y_ONLY) {
+        uint32_t cnt = FH - f < PFX_ROWS_Y_ONLY ? FH - f : PFX_ROWS_Y_ONLY;
+        pfx_process(&state, strip, 0, f, cnt, FW);
+    }
+    clock_t g1 = clock();
+
+    /* Warm-bake Large 9x9 grain before benchmarking steady-state per-photo time */
     const PfxSettings all = {
-        .grain = PFX_GRAIN_CNEG_MD,
-        .mist = PFX_MIST_HDF_MD,
-        .vignette = PFX_VIG_MILD,
-        .border = PFX_BORDER_POLAROID,
-        .leak = PFX_LEAK_MED,
+        .grain_level = PFX_GRAIN_L4,
+        .grain_size = PFX_GRAIN_LARGE,
+        .mist = PFX_MIST_HDF_STRONG,
         .date = PFX_DATE_YYMMDD
     };
     const PfxDateTime dt = {.year = 2026, .month = 12, .day = 29, .hour = 22, .minute = 35, .valid = 1};
-    clock_t t0 = clock();
-    pfx_begin_ex(&state, FW, FH, 0, 42, all, dt);
+    pfx_begin_ex(&state, FW, FH, 0, 41, all, dt, &scratch);
+
+    /* Benchmark 2: Mist-only on bright highlight scene (Y-only 32-row, full bloom) */
+    const PfxSettings mist_only = {.mist = PFX_MIST_HDF_STRONG};
+    memset(strip, 230, sizeof strip);
+    clock_t m0 = clock();
+    pfx_begin_ex(&state, FW, FH, 0, 42, mist_only, dt, &scratch);
     uint32_t step = pfx_pass1_step(&state);
-    for (uint32_t f = 0; f < FH; ) {
+    for (uint32_t f = pfx_pass1_first(&state); f < FH; ) {
         uint32_t max_s = (FH - 1u - f) / step + 1u;
-        uint32_t cnt = max_s < PFX_ROWS ? max_s : PFX_ROWS;
-        pfx_pass1_rows(&state, by, f, cnt, step, FW);
+        uint32_t cnt = max_s < PFX_ROWS_Y_ONLY ? max_s : PFX_ROWS_Y_ONLY;
+        pfx_pass1_rows(&state, strip, f, cnt, step, FW);
         f += cnt * step;
     }
     pfx_finish_pass1(&state);
-    for (uint32_t f = 0; f < FH; f += PFX_ROWS) {
-        uint32_t cnt = FH - f < PFX_ROWS ? FH - f : PFX_ROWS;
-        pfx_process(&state, by, bc, f, cnt, FW);
+    for (uint32_t f = 0; f < FH; f += PFX_ROWS_Y_ONLY) {
+        uint32_t cnt = FH - f < PFX_ROWS_Y_ONLY ? FH - f : PFX_ROWS_Y_ONLY;
+        pfx_process(&state, strip, 0, f, cnt, FW);
+    }
+    clock_t m1 = clock();
+
+    /* Benchmark 3: All 3 effects steady-state on midtone scene (zero-bloom fast skip) */
+    memset(strip, 140, sizeof strip);
+    clock_t t0 = clock();
+    pfx_begin_ex(&state, FW, FH, 0, 43, all, dt, &scratch);
+    step = pfx_pass1_step(&state);
+    for (uint32_t f = pfx_pass1_first(&state); f < FH; ) {
+        uint32_t max_s = (FH - 1u - f) / step + 1u;
+        uint32_t cnt = max_s < PFX_ROWS_Y_ONLY ? max_s : PFX_ROWS_Y_ONLY;
+        pfx_pass1_rows(&state, strip, f, cnt, step, FW);
+        f += cnt * step;
+    }
+    pfx_finish_pass1(&state);
+    for (uint32_t f = 0; f < FH; ) {
+        int need_c = 0;
+        uint32_t cnt = pfx_strip_rows(&state, f, &need_c);
+        pfx_process(&state, strip, need_c ? strip + PFX_ROWS_YC * FW : 0, f, cnt, FW);
+        f += cnt;
     }
     clock_t t1 = clock();
-    double ms = (double)(t1 - t0) * 1000.0 / (double)CLOCKS_PER_SEC;
-    printf("PhotoFX DSP 5568x3712 all-6-effects host bench: %.1f ms (state %u B, strip %u B)\n",
-           ms, (unsigned)sizeof state, (unsigned)(sizeof by + sizeof bc));
+
+    /* Benchmark 4: All 3 effects steady-state on bright highlight scene (full bloom) */
+    memset(strip, 230, sizeof strip);
+    clock_t b0 = clock();
+    pfx_begin_ex(&state, FW, FH, 0, 44, all, dt, &scratch);
+    for (uint32_t f = pfx_pass1_first(&state); f < FH; ) {
+        uint32_t max_s = (FH - 1u - f) / step + 1u;
+        uint32_t cnt = max_s < PFX_ROWS_Y_ONLY ? max_s : PFX_ROWS_Y_ONLY;
+        pfx_pass1_rows(&state, strip, f, cnt, step, FW);
+        f += cnt * step;
+    }
+    pfx_finish_pass1(&state);
+    for (uint32_t f = 0; f < FH; ) {
+        int need_c = 0;
+        uint32_t cnt = pfx_strip_rows(&state, f, &need_c);
+        pfx_process(&state, strip, need_c ? strip + PFX_ROWS_YC * FW : 0, f, cnt, FW);
+        f += cnt;
+    }
+    clock_t b1 = clock();
+
+    double g_ms = (double)(g1 - g0) * 1000.0 / (double)CLOCKS_PER_SEC;
+    double m_ms = (double)(m1 - m0) * 1000.0 / (double)CLOCKS_PER_SEC;
+    double a_ms = (double)(t1 - t0) * 1000.0 / (double)CLOCKS_PER_SEC;
+    double b_ms = (double)(b1 - b0) * 1000.0 / (double)CLOCKS_PER_SEC;
+    printf("PhotoFX v0.3.0 5568x3712 host bench: grain %.1f ms | mist-full %.1f ms | all-3 sparse %.1f ms | all-3 full %.1f ms (state %u B, strip %u B)\n",
+           g_ms, m_ms, a_ms, b_ms, (unsigned)sizeof state, (unsigned)sizeof strip);
 }
 
 int main(void)
@@ -358,12 +383,9 @@ int main(void)
     stripes();
     diffusion();
     grain();
-    light_leak();
     date_stamp();
-    vignette();
-    borders();
     bounds();
     bench_full_res();
-    printf("PhotoFX DSP v0.2.0 passed: HDF, White/Black Mist, CNeg/BW Grain, Light Leak, Date Stamp, Vignette, Borders, 1..8 rows\n");
+    printf("PhotoFX DSP v0.3.0 passed: Nikon Zf grain, Y-only 16x16 Black Mist/HDF, stamp-only C, 1..32 rows\n");
     return 0;
 }

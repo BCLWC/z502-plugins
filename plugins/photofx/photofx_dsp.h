@@ -1,58 +1,79 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
-/* Clean-room streaming full-range 8-bit 4:2:2 Film FX DSP for Fenestra Slot 11.
+/* Clean-room streaming full-range 8-bit 4:2:2 Film FX DSP v0.3.0 for Fenestra Slot 11.
  * Zero dynamic allocation, zero floating-point, strip-height invariant across 1..PFX_ROWS.
  *
- * Optical pipeline per photo:
- *   Pass 1 (only when mist != 0): subsampled Y-only reads via pfx_pass1_rows() ->
- *          pfx_finish_pass1() builds dual-scale IIR diffusion field in core[].
- *   Pass 2 (rows 0..height-1 in strips of 1..PFX_ROWS):
- *          1. Optical Diffusion (pre-interpolated row LUT, White/Black Mist, Dual-Scale HDF)
- *          2. Procedural Random Light Leak (16px anchor 2D cubic B-spline Screen + warm chroma)
- *          3. Optical Vignette
- *          4. Multi-Scale Silver-Salt Film Grain (zero-div 1x1 + 2x2 + 4x4 clumps, H&D curve)
- *          5. Posture-Aware Quartz 7-Segment LED Date Stamp with Halation Glow
- *          6. Orientation-Aware Print Border (White / Polaroid / Black)
- *
- * Chroma skip: when only B&W grain is enabled (!pfx_needs_chroma(s)), c may be NULL.
+ * Focused 3-effect high-throughput pipeline per photo:
+ *   1. Authentic Nikon Zf Twisted-Torus Silver-Halide Film Grain:
+ *      - Clean-room 83x83 SplitMix32 + Irwin-Hall n=4 noise maps
+ *      - Pre-baked seamless 512x256 twisted torus (twist_dx=192) cached across shots
+ *      - Caller-supplied temporary bake scratch (reuses strip buffer -> 0 B permanent scratch)
+ *      - 3 kernel sizes (Small 3x3 binomial, Medium 5x5 Gaussian, Large 9x9 two-stage 5x5->5x5)
+ *        x 6 intensities (1..6) = 18 levels
+ *      - Pure Y-luma only with Zf knees [32, 223] (pure black 0, pure white 255, Cb/Cr untouched)
+ *   2. High-Resolution Optical Highlight Diffusion (Black Mist / Dual-Scale HDF):
+ *      - Pure Y-luma Screen bloom (preserves colored light halos + skips C-plane completely!)
+ *      - Compact uint8_t 16x16 cell grid, 1 row/cell Pass 1 with 0-division LUT
+ *      - Skin-safe thresholds (Black Mist 172, HDF 152), pre-multiplied mist_alpha in Pass 1
+ *      - Full-row & 16px-cell zero-bloom fast skip + zero-multiply linear ramp in Pass 2
+ *   3. Posture-Aware Quartz 7-Segment LED Date Stamp with Amber Halation Glow:
+ *      - Uses live camera RTC (FX_PHOTO_TIME) and orientation posture (0..3)
+ *      - Only rows overlapping [stamp_y0, stamp_y1) need C-plane (97% of photo stays Y-only!)
  */
 #ifndef PHOTOFX_DSP_H
 #define PHOTOFX_DSP_H
 #include <stdint.h>
 
-#define PFX_WIDTH       6000u
-#define PFX_ROWS        8u
-#define PFX_MAX_GW      188u /* ceil(6000 / 32) */
-#define PFX_MAX_GH      125u /* ceil(4000 / 32) */
-#define PFX_MAX_WGW     94u  /* ceil(PFX_MAX_GW / 2) */
-#define PFX_MAX_WGH     63u  /* ceil(PFX_MAX_GH / 2) */
-#define PFX_LEAK_GW     65u
-#define PFX_LEAK_GH     45u
-#define PFX_LEAK_NODES  (PFX_LEAK_GW * PFX_LEAK_GH) /* 2925 */
-#define PFX_LEAK_ANC_MAX ((PFX_WIDTH >> 4) + 2u)    /* 377 anchors @ 16px */
-#define PFX_DATE_W      240u
-#define PFX_DATE_H      36u
-#define PFX_GRAIN_MASK  511u
-#define PFX_GRAIN_SIZE  528u
+#define PFX_WIDTH           6000u
+#define PFX_MAX_HEIGHT      4200u
+#define PFX_ROWS_YC         16u
+#define PFX_ROWS_Y_ONLY     32u
+#define PFX_ROWS            PFX_ROWS_Y_ONLY
+
+/* 16x16 diffusion grid for up to 6000x4200 (4x finer than v0.2.0's 32x32 grid) */
+#define PFX_MAX_GW          375u /* ceil(6000 / 16) */
+#define PFX_MAX_GH          263u /* ceil(4200 / 16) */
+#define PFX_MAX_WGW         188u /* ceil(PFX_MAX_GW / 2) */
+#define PFX_MAX_WGH         132u /* ceil(PFX_MAX_GH / 2) */
+
+/* Nikon Zf twisted-torus silver-halide grain geometry */
+#define PFX_FG_MAP_DIM      83u
+#define PFX_FG_MAP_ELEMENTS 6889u  /* 83 * 83 */
+#define PFX_FG_TILE_W       512u
+#define PFX_FG_TILE_H       256u
+#define PFX_FG_TILE_TWIST   192u
+#define PFX_FG_TILE_BYTES   (PFX_FG_TILE_W * PFX_FG_TILE_H) /* 131,072 B */
+#define PFX_FG_ROW_PAD      16u
+#define PFX_FG_ROW_STRIDE   (PFX_FG_TILE_W + 2u * PFX_FG_ROW_PAD) /* 544 */
+#define PFX_FG_TILE_PERIOD  5u
+#define PFX_FG_TILE_STEP    23u
+#define PFX_FG_IDX_PERIOD   415u   /* 5 * 83 */
+#define PFX_FG_BAKED_MAGIC  UINT32_C(0x5A464752) /* "ZFGR" */
+
+/* Quartz 7-segment LED date stamp canvas */
+#define PFX_DATE_W          240u
+#define PFX_DATE_H          36u
+
+enum PfxGrainLevel {
+    PFX_GRAIN_OFF = 0,
+    PFX_GRAIN_L1, PFX_GRAIN_L2, PFX_GRAIN_L3,
+    PFX_GRAIN_L4, PFX_GRAIN_L5, PFX_GRAIN_L6,
+    PFX_GRAIN_LEVEL_COUNT
+};
+
+enum PfxGrainSize {
+    PFX_GRAIN_SMALL = 0,  /* 3x3 binomial */
+    PFX_GRAIN_MEDIUM = 1, /* 5x5 Nikon Gaussian (default) */
+    PFX_GRAIN_LARGE = 2,  /* 9x9 two-stage 5x5 -> 5x5 */
+    PFX_GRAIN_SIZE_COUNT
+};
 
 enum PfxMist {
     PFX_MIST_OFF = 0,
-    PFX_MIST_WHITE_25, PFX_MIST_WHITE_50, PFX_MIST_WHITE_100,
-    PFX_MIST_BLACK_25, PFX_MIST_BLACK_50, PFX_MIST_BLACK_100,
-    PFX_MIST_HDF_LO,   PFX_MIST_HDF_MD,   PFX_MIST_HDF_HI,
+    PFX_MIST_BLACK_SOFT,
+    PFX_MIST_BLACK_STRONG,
+    PFX_MIST_HDF_SOFT,
+    PFX_MIST_HDF_STRONG,
     PFX_MIST_COUNT
-};
-
-enum PfxGrain {
-    PFX_GRAIN_OFF = 0,
-    PFX_GRAIN_CNEG_LO, PFX_GRAIN_CNEG_MD, PFX_GRAIN_CNEG_HI,
-    PFX_GRAIN_BW_LO,   PFX_GRAIN_BW_MD,   PFX_GRAIN_BW_HI,
-    PFX_GRAIN_COUNT
-};
-
-enum PfxLeak {
-    PFX_LEAK_OFF = 0,
-    PFX_LEAK_SOFT, PFX_LEAK_MED, PFX_LEAK_HIGH, PFX_LEAK_RETRO,
-    PFX_LEAK_COUNT
 };
 
 enum PfxDate {
@@ -61,22 +82,11 @@ enum PfxDate {
     PFX_DATE_COUNT
 };
 
-enum PfxVignette {
-    PFX_VIG_OFF = 0, PFX_VIG_MILD, PFX_VIG_STRONG, PFX_VIG_COUNT
-};
-
-enum PfxBorder {
-    PFX_BORDER_OFF = 0, PFX_BORDER_WHITE, PFX_BORDER_POLAROID, PFX_BORDER_BLACK,
-    PFX_BORDER_COUNT
-};
-
 typedef struct {
-    uint32_t grain;    /* 0..6 */
-    uint32_t mist;     /* 0..9 */
-    uint32_t vignette; /* 0..2 */
-    uint32_t border;   /* 0..3 */
-    uint32_t leak;     /* 0..4 */
-    uint32_t date;     /* 0..4 */
+    uint32_t grain_level; /* 0..6 */
+    uint32_t grain_size;  /* 0..2 (Small / Medium / Large) */
+    uint32_t mist;        /* 0..4 (Off / Black Soft / Black Strong / HDF Soft / HDF Strong) */
+    uint32_t date;        /* 0..4 */
 } PfxSettings;
 
 typedef struct {
@@ -84,42 +94,41 @@ typedef struct {
     uint8_t  month, day, hour, minute, valid;
 } PfxDateTime;
 
+/* Temporary grain bake workspace (~29.5 KiB); caller supplies idle strip memory. */
 typedef struct {
-    uint8_t  ly[PFX_LEAK_NODES];
-    int8_t   scb[PFX_LEAK_NODES];
-    int8_t   scr[PFX_LEAK_NODES];
-    uint8_t  row_nz[PFX_LEAK_GH];
-    uint16_t y_min, y_max;
-} PfxLeakGrid;
+    int16_t  grain_map[6896];
+    uint8_t  idx_lut[PFX_FG_TILE_W];
+    uint32_t row_seed[PFX_FG_TILE_H];
+    int16_t  raw_ring[5][PFX_FG_ROW_STRIDE];
+    int16_t  mid_ring[5][PFX_FG_ROW_STRIDE];
+    int16_t  twist_buf[2][PFX_FG_ROW_STRIDE];
+    int16_t  out_row[PFX_FG_ROW_STRIDE];
+} PfxGrainBakeScratch;
 
 typedef struct {
     uint32_t width, height, posture, seed, next;
-    uint32_t mist, grain, leak, date, border;
-    uint32_t falloff, mist_alpha;
-    uint32_t cell_shift, pass1_step, gw, gh, pass1_rows_seen;
-    uint32_t left, right, top, bottom, paper;
+    uint32_t grain_level, grain_size, mist, date;
+    uint32_t grain_ox, grain_oy;
+    uint32_t grain_baked_magic, grain_baked_key;
+    uint32_t mist_alpha;
+    uint32_t cell_shift, pass1_step, pass1_offset, gw, gh, pass1_rows_seen;
     uint32_t stamp_on, stamp_mw, stamp_x0, stamp_y0, stamp_x1, stamp_y1, stamp_w, stamp_h;
-    uint32_t grain_hi_res, grain_do_uv;
-    uint32_t leak_on;
     uint32_t date_ready;
-    uint32_t leak_step_q16;
     PfxDateTime dt;
-    uint8_t  x2[PFX_WIDTH / 2u];
-    int8_t   grain_tile[PFX_GRAIN_SIZE];
-    uint8_t  hd_luma[64];
-    uint8_t  hd_chroma[64];
-    PfxLeakGrid leak_grid;
-    uint16_t core[PFX_MAX_GW * PFX_MAX_GH]; /* 47,000 B: energy & final bloom field */
+    uint8_t  energy_lut[256];               /* 256 B: zero-division highlight energy curve */
+    /* Persistent across shots: only rebaked when (grain_level, grain_size, hi_res) changes. */
+    int8_t   grain_tile[PFX_FG_TILE_BYTES]; /* 131,072 B */
+    uint8_t  core[PFX_MAX_GW * PFX_MAX_GH]; /*  98,625 B: 16x16 energy & pre-multiplied wa field */
     union {
-        uint16_t wide[PFX_MAX_WGW * PFX_MAX_WGH]; /* 11,844 B: HDF wide veil during Pass 1 */
+        uint8_t wide[PFX_MAX_WGW * PFX_MAX_WGH]; /* 24,816 B: active only during pfx_finish_pass1() */
         struct {
             uint8_t mask[PFX_DATE_W * PFX_DATE_H]; /* 8,640 B: crisp 7-seg mask */
             uint8_t glow[PFX_DATE_W * PFX_DATE_H]; /* 8,640 B: blurred halation glow */
-        } date;
-    } u; /* 17,280 B */
+        } date;                             /* 17,280 B: active during Pass 2 */
+    } u;                                    /* 24,816 B */
 } PfxDsp;
 
-_Static_assert(sizeof(PfxDsp) <= 84u * 1024u, "PhotoFX filter state exceeds 84 KiB");
+_Static_assert(sizeof(PfxDsp) <= 252u * 1024u, "PhotoFX DSP state exceeds 252 KiB");
 
 static inline uint32_t pfx_hash32(uint32_t x)
 {
@@ -131,19 +140,33 @@ static inline uint32_t pfx_hash32(uint32_t x)
     return x;
 }
 
-static inline uint32_t pfx_xorshift(uint32_t *rng)
+static inline uint32_t pfx_xorshift32(uint32_t s)
 {
-    uint32_t v = *rng ? *rng : UINT32_C(0xc513fa01);
-    v ^= v << 13;
-    v ^= v >> 17;
-    v ^= v << 5;
-    *rng = v;
-    return v;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
 }
 
-static inline int32_t pfx_clamp_i32(int32_t v, int32_t lo, int32_t hi)
+static inline int32_t pfx_asr_s32(int32_t v, uint32_t shift)
 {
-    return v < lo ? lo : (v > hi ? hi : v);
+    uint32_t u = (uint32_t)v;
+    uint32_t sign = (v < 0) ? (~0u << (32u - shift)) : 0u;
+    return (int32_t)((u >> shift) | sign);
+}
+
+static inline int32_t pfx_round_sym_s32(int32_t v, uint32_t shift)
+{
+    int32_t half = (int32_t)(1u << (shift - 1u));
+    int32_t adj = (v < 0) ? -1 : 0;
+    return pfx_asr_s32(v + half + adj, shift);
+}
+
+static inline int16_t pfx_clamp_s16(int32_t v)
+{
+    if (v < -32768) return (int16_t)-32768;
+    if (v > 32767) return (int16_t)32767;
+    return (int16_t)v;
 }
 
 static inline uint8_t pfx_clamp_u8(int32_t v)
@@ -151,240 +174,320 @@ static inline uint8_t pfx_clamp_u8(int32_t v)
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-static inline uint32_t pfx_axis2(uint32_t at, uint32_t n)
+/* ---- Nikon Zf Twisted-Torus Silver-Halide Grain Baker ---- */
+
+static inline uint32_t pfx_fg_fold_seed(uint64_t seed)
 {
-    uint32_t t = 2u * at + 1u;
-    uint32_t d = (t > n) ? t - n : n - t;
-    uint64_t size2 = (uint64_t)n * n;
-    return (uint32_t)(((uint64_t)d * d * 255u + size2 / 2u) / size2);
+    uint64_t x = seed ^ UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+    x ^= (x >> 31);
+    uint32_t s = (uint32_t)(x ^ (x >> 32));
+    return s ? s : UINT32_C(0x12345678);
 }
 
-static inline uint32_t pfx_isqrt32(uint32_t n)
+static inline void pfx_fg_synth_map(int16_t *dst, uint32_t seed, int32_t mul, uint32_t shift,
+                                    uint32_t blend_w)
 {
-    uint32_t res = 0u, bit = UINT32_C(1) << 30;
-    while (bit > n) bit >>= 2;
-    while (bit) {
-        if (n >= res + bit) { n -= res + bit; res = (res >> 1) + bit; }
-        else res >>= 1;
-        bit >>= 2;
+    uint32_t st = seed;
+    int32_t half = (int32_t)(1u << (shift - 1u));
+    int32_t sum = 0;
+
+    for (uint32_t i = 0u; i < PFX_FG_MAP_ELEMENTS; ++i) {
+        st += UINT32_C(0x9E3779B9);
+        uint32_t z = st;
+        z = (z ^ (z >> 16)) * UINT32_C(0x85EBCA6B);
+        z = (z ^ (z >> 13)) * UINT32_C(0xC2B2AE35);
+        z ^= (z >> 16);
+
+        int32_t g = (int32_t)((z & 0xFFu) + ((z >> 8) & 0xFFu) +
+                              ((z >> 16) & 0xFFu) + ((z >> 24) & 0xFFu)) - 510;
+        int32_t scaled;
+        if (g >= 0) scaled = (int32_t)(((uint32_t)(g * mul + half)) >> shift);
+        else        scaled = -(int32_t)(((uint32_t)((-g) * mul + half)) >> shift);
+        dst[i] = (int16_t)scaled;
+        sum += scaled;
     }
-    return res;
+
+    int32_t n = (int32_t)PFX_FG_MAP_ELEMENTS;
+    int32_t dc = (sum >= 0) ? ((sum + (n >> 1)) / n) : -(((-sum) + (n >> 1)) / n);
+    for (uint32_t i = 0u; i < PFX_FG_MAP_ELEMENTS; ++i) {
+        int32_t zero_mean = (int32_t)dst[i] - dc;
+        int32_t prod = (int32_t)blend_w * zero_mean;
+        dst[i] = (int16_t)(uint16_t)(uint32_t)pfx_asr_s32(prod, 4u);
+    }
 }
 
-static inline int32_t pfx_sin_q10(int32_t idx)
+static inline void pfx_fg_pad_periodic(int16_t *row, uint32_t r)
 {
-    static const uint16_t k_sin[65] = {
-           0,   25,   50,   75,  100,  125,  150,  175,  200,  224,  249,  273,  297,
-         321,  345,  369,  392,  415,  438,  460,  483,  505,  527,  548,  569,  590,
-         610,  630,  650,  669,  688,  706,  724,  742,  759,  775,  791,  807,  822,
-         837,  851,  865,  878,  891,  903,  915,  926,  936,  946,  955,  964,  972,
-         980,  987,  993,  999, 1004, 1009, 1013, 1016, 1019, 1021, 1023, 1024, 1024
-    };
-    uint32_t q = (uint32_t)idx & 255u;
-    if (q <= 64u)  return (int32_t)k_sin[q];
-    if (q <= 128u) return (int32_t)k_sin[128u - q];
-    if (q <= 192u) return -(int32_t)k_sin[q - 128u];
-    return -(int32_t)k_sin[256u - q];
+    for (uint32_t k = 1u; k <= r; ++k) {
+        row[-(int32_t)k] = row[PFX_FG_TILE_W - k];
+        row[PFX_FG_TILE_W - 1u + k] = row[k - 1u];
+    }
 }
 
-/* ---- Silver-Salt Film Grain Setup ---- */
-static inline void pfx_init_grain(PfxDsp *s)
+static inline void pfx_fg_blur3_row(const int16_t *r0, const int16_t *r1, const int16_t *r2,
+                                    int16_t *out)
 {
-    static const uint8_t k_hd_luma[64] = {
-          0,   6,  15,  28,  45,  65,  86, 108, 130, 152, 172, 190, 206, 220, 232, 241,
-        248, 252, 255, 255, 254, 251, 247, 242, 236, 229, 221, 213, 205, 196, 187, 178,
-        169, 160, 151, 142, 133, 124, 115, 106,  97,  88,  79,  71,  63,  55,  48,  41,
-         35,  29,  24,  19,  15,  11,   8,   6,   4,   2,   1,   1,   0,   0,   0,   0
-    };
-    static const uint8_t k_hd_chroma[64] = {
-          0,   8,  18,  32,  50,  70,  92, 114, 136, 156, 176, 194, 210, 224, 235, 243,
-        249, 253, 255, 254, 252, 248, 242, 235, 226, 217, 206, 195, 184, 172, 160, 148,
-        136, 124, 113, 102,  92,  82,  73,  65,  57,  50,  44,  38,  33,  28,  24,  20,
-         16,  13,  10,   8,   6,   4,   3,   2,   1,   1,   0,   0,   0,   0,   0,   0
-    };
-    s->grain_hi_res = (s->width >= 2400u) ? 1u : 0u;
-    uint32_t amp = 0u, uv_amp = 0u;
-    switch (s->grain) {
-    case PFX_GRAIN_CNEG_LO: amp = s->grain_hi_res ? 16u : 14u; uv_amp = 6u;  break;
-    case PFX_GRAIN_CNEG_MD: amp = s->grain_hi_res ? 28u : 24u; uv_amp = 10u; break;
-    case PFX_GRAIN_CNEG_HI: amp = s->grain_hi_res ? 42u : 36u; uv_amp = 14u; break;
-    case PFX_GRAIN_BW_LO:   amp = s->grain_hi_res ? 20u : 17u; uv_amp = 0u;  break;
-    case PFX_GRAIN_BW_MD:   amp = s->grain_hi_res ? 34u : 28u; uv_amp = 0u;  break;
-    case PFX_GRAIN_BW_HI:   amp = s->grain_hi_res ? 50u : 42u; uv_amp = 0u;  break;
-    default: return;
+    for (uint32_t x = 0u; x < PFX_FG_TILE_W; ++x) {
+        int32_t ix = (int32_t)x;
+        int32_t vl = (int32_t)r0[ix - 1] + 2 * (int32_t)r1[ix - 1] + (int32_t)r2[ix - 1];
+        int32_t vc = (int32_t)r0[ix]     + 2 * (int32_t)r1[ix]     + (int32_t)r2[ix];
+        int32_t vr = (int32_t)r0[ix + 1] + 2 * (int32_t)r1[ix + 1] + (int32_t)r2[ix + 1];
+        out[ix] = pfx_clamp_s16(pfx_round_sym_s32(vl + 2 * vc + vr, 4u));
     }
-    s->grain_do_uv = (uv_amp != 0u) ? 1u : 0u;
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        s->hd_luma[i]   = (uint8_t)(((uint32_t)k_hd_luma[i] * amp + 128u) >> 8);
-        s->hd_chroma[i] = (uint8_t)(((uint32_t)k_hd_chroma[i] * uv_amp + 128u) >> 8);
-    }
-    /* Zero-mean approximate-Gaussian tile via sum of 3 uniform bytes (*85 >> 8 ~ /3) */
-    uint32_t rng = pfx_hash32(s->seed ^ UINT32_C(0x51a7c3d9));
-    for (uint32_t i = 0u; i < 512u; ++i) {
-        uint32_t r = pfx_xorshift(&rng);
-        int32_t g = (int32_t)(r & 255u) + (int32_t)((r >> 8) & 255u) + (int32_t)((r >> 16) & 255u) - 384;
-        g = (g * 85) >> 8;
-        s->grain_tile[i] = (int8_t)pfx_clamp_i32(g, -127, 127);
-    }
-    for (uint32_t i = 0u; i < (PFX_GRAIN_SIZE - 512u); ++i)
-        s->grain_tile[512u + i] = s->grain_tile[i];
 }
 
-/* ---- Procedural Random Light Leak Setup (65x45 grid) ---- */
-typedef struct {
-    int32_t cx, cy;
-    int32_t rx, ry;
-    int32_t cos_a, sin_a;
-    int32_t gain;
-    int32_t dcb, dcr;
-} PfxLobe;
-
-static inline void pfx_init_leak(PfxDsp *s)
+static inline void pfx_fg_blur5_row(const int16_t *r0, const int16_t *r1, const int16_t *r2,
+                                    const int16_t *r3, const int16_t *r4, int16_t *out)
 {
-    s->leak_on = 0u;
-    if (!s->leak || s->leak >= PFX_LEAK_COUNT || s->width < 16u || s->height < 16u) return;
+    for (uint32_t x = 0u; x < PFX_FG_TILE_W; ++x) {
+        int32_t ix = (int32_t)x;
+        int32_t s0_m2 = r2[ix - 2], s0_m1 = r2[ix - 1], s0_0 = r2[ix],
+                s0_p1 = r2[ix + 1], s0_p2 = r2[ix + 2];
+        int32_t s1_m2 = (int32_t)r1[ix - 2] + (int32_t)r3[ix - 2];
+        int32_t s1_m1 = (int32_t)r1[ix - 1] + (int32_t)r3[ix - 1];
+        int32_t s1_0  = (int32_t)r1[ix]     + (int32_t)r3[ix];
+        int32_t s1_p1 = (int32_t)r1[ix + 1] + (int32_t)r3[ix + 1];
+        int32_t s1_p2 = (int32_t)r1[ix + 2] + (int32_t)r3[ix + 2];
+        int32_t s2_m1 = (int32_t)r0[ix - 1] + (int32_t)r4[ix - 1];
+        int32_t s2_0  = (int32_t)r0[ix]     + (int32_t)r4[ix];
+        int32_t s2_p1 = (int32_t)r0[ix + 1] + (int32_t)r4[ix + 1];
 
-    uint32_t rng = pfx_hash32(s->seed ^ (s->leak * UINT32_C(0x9e3779b9)) ^ UINT32_C(0x4c45414b));
-    uint32_t strength_q8 = 0u;
-    int32_t retro = 0;
-    switch (s->leak) {
-    case PFX_LEAK_SOFT:  strength_q8 = 108u; break;
-    case PFX_LEAK_MED:   strength_q8 = 164u; break;
-    case PFX_LEAK_HIGH:  strength_q8 = 224u; break;
-    case PFX_LEAK_RETRO: strength_q8 = 186u; retro = 1; break;
-    default: return;
+        int32_t acc = 40 * s0_0
+                    + 26 * (s0_m1 + s0_p1 + s1_0)
+                    + 15 * (s1_m1 + s1_p1)
+                    +  7 * (s0_m2 + s0_p2 + s2_0)
+                    +  3 * (s1_m2 + s1_p2 + s2_m1 + s2_p1);
+        out[ix] = pfx_clamp_s16(pfx_round_sym_s32(acc, 8u));
     }
+}
 
-    uint32_t edge = pfx_xorshift(&rng) & 3u;
-    uint32_t lobe_count = 2u + (pfx_xorshift(&rng) & 1u);
-    PfxLobe lobes[3];
+static inline const int16_t *pfx_fg_fetch_torus_row(const int16_t *src_row, int32_t sy,
+                                                    uint32_t r, PfxGrainBakeScratch *bs,
+                                                    uint32_t *twist_slot)
+{
+    if (sy >= 0 && sy < (int32_t)PFX_FG_TILE_H) return src_row;
+    uint32_t sx = (sy < 0) ? (PFX_FG_TILE_W - PFX_FG_TILE_TWIST) : PFX_FG_TILE_TWIST;
+    int16_t *dst = bs->twist_buf[*twist_slot] + PFX_FG_ROW_PAD;
+    *twist_slot = (*twist_slot + 1u) & 1u;
 
-    for (uint32_t l = 0u; l < lobe_count; ++l) {
-        PfxLobe *lb = &lobes[l];
-        int32_t pos = (int32_t)(pfx_xorshift(&rng) % 768u) + 128;
-        int32_t inset = (int32_t)(pfx_xorshift(&rng) % 140u) - 40;
-        if (edge == 0u)      { lb->cx = inset;        lb->cy = pos; }
-        else if (edge == 1u) { lb->cx = 1024 - inset; lb->cy = pos; }
-        else if (edge == 2u) { lb->cx = pos;          lb->cy = inset; }
-        else                 { lb->cx = pos;          lb->cy = 1024 - inset; }
-        if (l == 2u) {
-            lb->cx = 1024 - lb->cx;
-            lb->cy = (lb->cy + 360) & 1023;
+    uint32_t tail = PFX_FG_TILE_W - sx;
+    for (uint32_t x = 0u; x < tail; ++x) dst[x] = src_row[x + sx];
+    for (uint32_t x = 0u; x < sx; ++x)   dst[tail + x] = src_row[x];
+    pfx_fg_pad_periodic(dst, r);
+    return dst;
+}
+
+static inline void pfx_fg_gen_raw_row(const PfxGrainBakeScratch *bs, uint32_t ty,
+                                      int16_t *dst_row, uint32_t r)
+{
+    const int16_t *gm_row = bs->grain_map + (uint32_t)bs->idx_lut[ty] * PFX_FG_MAP_DIM;
+    uint32_t state = bs->row_seed[ty];
+
+    for (uint32_t x = 0u; x < PFX_FG_TILE_W; x += 32u) {
+        state = pfx_xorshift32(state);
+        uint32_t bits = state;
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            int16_t g = gm_row[bs->idx_lut[x + b]];
+            dst_row[x + b] = (bits & 1u) ? g : (int16_t)(uint16_t)(0u - (uint16_t)g);
+            bits >>= 1;
         }
-        int32_t ang = (int32_t)(pfx_xorshift(&rng) & 255u);
-        lb->cos_a = pfx_sin_q10(ang + 64);
-        lb->sin_a = pfx_sin_q10(ang);
-        lb->rx = 180 + (int32_t)(pfx_xorshift(&rng) % 240u);
-        lb->ry = 280 + (int32_t)(pfx_xorshift(&rng) % 340u);
-        lb->gain = (int32_t)((strength_q8 * (l == 0u ? 256u : (l == 1u ? 184u : 132u))) >> 8);
-        if (retro && l == 1u)      { lb->dcb = 16;  lb->dcr = 58; }
-        else if (retro && l == 2u) { lb->dcb = -10; lb->dcr = 40; }
-        else if (l == 0u)          { lb->dcb = -54; lb->dcr = 74; }
-        else                       { lb->dcb = -48; lb->dcr = 48; }
+    }
+    if (r > 0u) pfx_fg_pad_periodic(dst_row, r);
+}
+
+static inline void pfx_fg_blur_torus_row(PfxGrainBakeScratch *bs,
+                                         int16_t (*ring)[PFX_FG_ROW_STRIDE],
+                                         int32_t center_lin, uint32_t center_ty,
+                                         uint32_t r, int16_t *dst_row)
+{
+    uint32_t twist_slot = 0u;
+    if (r == 1u) {
+        const int16_t *a0 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin - 1 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty - 1, 1u, bs, &twist_slot);
+        const int16_t *a1 = ring[(uint32_t)(center_lin + 10) % 5u] + PFX_FG_ROW_PAD;
+        const int16_t *a2 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin + 1 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty + 1, 1u, bs, &twist_slot);
+        pfx_fg_blur3_row(a0, a1, a2, dst_row);
+    } else {
+        const int16_t *a0 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin - 2 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty - 2, 2u, bs, &twist_slot);
+        const int16_t *a1 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin - 1 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty - 1, 2u, bs, &twist_slot);
+        const int16_t *a2 = ring[(uint32_t)(center_lin + 10) % 5u] + PFX_FG_ROW_PAD;
+        const int16_t *a3 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin + 1 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty + 1, 2u, bs, &twist_slot);
+        const int16_t *a4 = pfx_fg_fetch_torus_row(
+            ring[(uint32_t)(center_lin + 2 + 10) % 5u] + PFX_FG_ROW_PAD,
+            (int32_t)center_ty + 2, 2u, bs, &twist_slot);
+        pfx_fg_blur5_row(a0, a1, a2, a3, a4, dst_row);
+    }
+}
+
+static inline void pfx_fg_store_s8(const int16_t *src, int8_t *dst)
+{
+    for (uint32_t x = 0u; x < PFX_FG_TILE_W; ++x) {
+        int32_t v = src[x];
+        if (v < -128) v = -128;
+        if (v > 127) v = 127;
+        dst[x] = (int8_t)v;
+    }
+}
+
+static inline int pfx_fg_ensure_tile(PfxDsp *s, PfxGrainBakeScratch *bs)
+{
+    static const uint8_t k_full_weights_q4[6] = { 2u, 3u, 7u, 11u, 16u, 16u };
+    static const uint8_t k_full_blur_sizes[3] = { 3u, 5u, 9u };
+    static const uint8_t k_red_blur_sizes[3]  = { 3u, 5u, 5u };
+    static const uint8_t k_red_weights_q4[3][6] = {
+        { 2u, 3u, 5u,  7u, 10u, 13u },
+        { 2u, 3u, 6u,  9u, 13u, 16u },
+        { 3u, 4u, 7u, 11u, 15u, 16u },
+    };
+
+    const uint32_t hi_res = (s->width >= 2400u) ? 1u : 0u;
+    const uint32_t lvl = s->grain_level;
+    const uint32_t sz = s->grain_size;
+    const uint32_t key = (hi_res << 16) | (lvl << 8) | (sz + 1u);
+
+    /* Fresh per-shot random torus origin shift (even when baked tile is cached!) */
+    uint32_t h = pfx_hash32(s->seed ^ (key * UINT32_C(0x9e3779b1)));
+    s->grain_ox = h & (PFX_FG_TILE_W - 1u);
+    s->grain_oy = (h >> 16) & (PFX_FG_TILE_H - 1u);
+
+    if (s->grain_baked_magic == PFX_FG_BAKED_MAGIC && s->grain_baked_key == key)
+        return 1;
+    if (!bs) return 0;
+
+    uint32_t blend_w, blur_size, use_map1;
+    uint64_t bake_seed;
+    if (hi_res) {
+        blend_w   = k_full_weights_q4[lvl - 1u];
+        blur_size = k_full_blur_sizes[sz];
+        use_map1  = (lvl == PFX_GRAIN_L6) ? 1u : 0u;
+        bake_seed = UINT64_C(0x5A35303246554C4C) ^ (uint64_t)((lvl << 8) | (sz + 1u));
+    } else {
+        blend_w   = k_red_weights_q4[sz][lvl - 1u];
+        blur_size = k_red_blur_sizes[sz];
+        use_map1  = (lvl == PFX_GRAIN_L6 && sz == PFX_GRAIN_LARGE) ? 1u : 0u;
+        bake_seed = UINT64_C(0x5A35303252454431) ^ (uint64_t)((lvl << 8) | (sz + 1u));
     }
 
-    PfxLeakGrid *g = &s->leak_grid;
-    uint16_t ymin = PFX_LEAK_GH, ymax = 0u;
-    for (uint32_t gy = 0u; gy < PFX_LEAK_GH; ++gy) {
-        int32_t vn = (int32_t)((gy * 1024u) / (PFX_LEAK_GH - 1u));
-        uint8_t nz = 0u;
-        for (uint32_t gx = 0u; gx < PFX_LEAK_GW; ++gx) {
-            int32_t un = (int32_t)((gx * 1024u) / (PFX_LEAK_GW - 1u));
-            int32_t sum_y = 0, sum_cb = 0, sum_cr = 0;
-            for (uint32_t l = 0u; l < lobe_count; ++l) {
-                const PfxLobe *lb = &lobes[l];
-                int32_t du = un - lb->cx;
-                int32_t dv = vn - lb->cy;
-                int32_t ru = (du * lb->cos_a - dv * lb->sin_a) >> 10;
-                int32_t rv = (du * lb->sin_a + dv * lb->cos_a) >> 10;
-                int32_t su = (ru * 256) / lb->rx;
-                int32_t sv = (rv * 256) / lb->ry;
-                uint32_t d2 = (uint32_t)(su * su + sv * sv);
-                if (d2 >= 65536u) continue;
-                uint32_t d = pfx_isqrt32(d2);
-                uint32_t fall = 256u - d;
-                uint32_t w = (fall * fall) >> 8;
-                w = (w * fall) >> 8;
-                int32_t contrib = (int32_t)((w * (uint32_t)lb->gain) >> 8);
-                if (contrib > 0) {
-                    sum_y  += contrib;
-                    sum_cb += (contrib * lb->dcb) >> 8;
-                    sum_cr += (contrib * lb->dcr) >> 8;
-                }
+    if (use_map1) pfx_fg_synth_map(bs->grain_map, UINT32_C(0x5A384702), 21, 5u, blend_w);
+    else          pfx_fg_synth_map(bs->grain_map, UINT32_C(0x5A384701),  7, 4u, blend_w);
+
+    for (uint32_t k = 0u; k < PFX_FG_IDX_PERIOD; ++k) {
+        bs->idx_lut[k] = (uint8_t)(((k / PFX_FG_TILE_PERIOD) * PFX_FG_TILE_STEP +
+                                    (k % PFX_FG_TILE_PERIOD)) % PFX_FG_MAP_DIM);
+    }
+    for (uint32_t k = PFX_FG_IDX_PERIOD; k < PFX_FG_TILE_W; ++k)
+        bs->idx_lut[k] = bs->idx_lut[k - PFX_FG_IDX_PERIOD];
+
+    uint32_t st = pfx_fg_fold_seed(bake_seed);
+    for (uint32_t y = 0u; y < PFX_FG_TILE_H; ++y) {
+        bs->row_seed[y] = st;
+        for (uint32_t blk = 0u; blk < (PFX_FG_TILE_W >> 5); ++blk)
+            st = pfx_xorshift32(st);
+    }
+
+    uint32_t r1 = 0u, r2 = 1u;
+    if (blur_size == 3u)      { r1 = 0u; r2 = 1u; }
+    else if (blur_size == 5u) { r1 = 0u; r2 = 2u; }
+    else                      { r1 = 2u; r2 = 2u; } /* 9x9: two-stage 5x5 -> 5x5 */
+
+    int16_t *out_row = bs->out_row + PFX_FG_ROW_PAD;
+    if (r1 == 0u) {
+        int32_t raw_next = -(int32_t)r2;
+        for (uint32_t oy = 0u; oy < PFX_FG_TILE_H; ++oy) {
+            while (raw_next <= (int32_t)oy + (int32_t)r2) {
+                uint32_t ty = (uint32_t)raw_next & (PFX_FG_TILE_H - 1u);
+                int16_t *dst = bs->raw_ring[(uint32_t)(raw_next + 10) % 5u] + PFX_FG_ROW_PAD;
+                pfx_fg_gen_raw_row(bs, ty, dst, r2);
+                ++raw_next;
             }
-            uint32_t idx = gy * PFX_LEAK_GW + gx;
-            if (sum_y > 220) sum_y = 220;
-            g->ly[idx]  = (uint8_t)sum_y;
-            g->scb[idx] = (int8_t)pfx_clamp_i32(sum_cb, -96, 96);
-            g->scr[idx] = (int8_t)pfx_clamp_i32(sum_cr, -96, 96);
-            if (sum_y >= 2) nz = 1u;
+            pfx_fg_blur_torus_row(bs, bs->raw_ring, (int32_t)oy, oy, r2, out_row);
+            pfx_fg_store_s8(out_row, s->grain_tile + (uint32_t)oy * PFX_FG_TILE_W);
         }
-        g->row_nz[gy] = nz;
-        if (nz) {
-            if (gy < ymin) ymin = (uint16_t)gy;
-            if (gy > ymax) ymax = (uint16_t)gy;
+    } else {
+        int32_t raw_next = -(int32_t)(r1 + r2);
+        int32_t mid_next = -(int32_t)r2;
+        for (uint32_t oy = 0u; oy < PFX_FG_TILE_H; ++oy) {
+            while (mid_next <= (int32_t)oy + (int32_t)r2) {
+                while (raw_next <= mid_next + (int32_t)r1) {
+                    uint32_t rty = (uint32_t)raw_next & (PFX_FG_TILE_H - 1u);
+                    int16_t *rdst = bs->raw_ring[(uint32_t)(raw_next + 10) % 5u] + PFX_FG_ROW_PAD;
+                    pfx_fg_gen_raw_row(bs, rty, rdst, r1);
+                    ++raw_next;
+                }
+                uint32_t mty = (uint32_t)mid_next & (PFX_FG_TILE_H - 1u);
+                int16_t *mdst = bs->mid_ring[(uint32_t)(mid_next + 10) % 5u] + PFX_FG_ROW_PAD;
+                pfx_fg_blur_torus_row(bs, bs->raw_ring, mid_next, mty, r1, mdst);
+                pfx_fg_pad_periodic(mdst, r2);
+                ++mid_next;
+            }
+            pfx_fg_blur_torus_row(bs, bs->mid_ring, (int32_t)oy, oy, r2, out_row);
+            pfx_fg_store_s8(out_row, s->grain_tile + (uint32_t)oy * PFX_FG_TILE_W);
         }
     }
 
-    if (ymin <= ymax) {
-        uint32_t r0 = ymin > 2u ? ymin - 2u : 0u;
-        uint32_t r1 = ymax + 2u < PFX_LEAK_GH ? ymax + 2u : PFX_LEAK_GH - 1u;
-        g->y_min = (uint16_t)((r0 * s->height) / (PFX_LEAK_GH - 1u));
-        g->y_max = (uint16_t)(((r1 * s->height) + (PFX_LEAK_GH - 2u)) / (PFX_LEAK_GH - 1u));
-        if (g->y_max >= s->height) g->y_max = (uint16_t)(s->height - 1u);
-        s->leak_step_q16 = (uint32_t)(((uint64_t)(PFX_LEAK_GW - 1u) << 20) / (s->width > 1u ? s->width - 1u : 1u));
-        s->leak_on = 1u;
-    }
+    s->grain_baked_magic = PFX_FG_BAKED_MAGIC;
+    s->grain_baked_key = key;
+    return 1;
 }
 
-/* Evaluate 2D cubic B-spline row into 16-pixel anchors (0 divisions in anchor loop) */
-static inline void pfx_leak_eval_row(const PfxDsp *s, const uint32_t lgy[4], const int32_t lw[4],
-                                     uint8_t *anc_ly, int8_t *anc_cb, int8_t *anc_cr)
+static inline uint8_t pfx_grain_pixel_zf(uint32_t yv, int32_t g)
 {
-    const PfxLeakGrid *lg = &s->leak_grid;
-    int16_t knot_ly[PFX_LEAK_GW], knot_cb[PFX_LEAK_GW], knot_cr[PFX_LEAK_GW];
-    const uint32_t b0 = lgy[0] * PFX_LEAK_GW, b1 = lgy[1] * PFX_LEAK_GW;
-    const uint32_t b2 = lgy[2] * PFX_LEAK_GW, b3 = lgy[3] * PFX_LEAK_GW;
-    const int32_t w0 = lw[0], w1 = lw[1], w2 = lw[2], w3 = lw[3];
-
-    for (uint32_t gx = 0u; gx < PFX_LEAK_GW; ++gx) {
-        knot_ly[gx] = (int16_t)((w0 * lg->ly[b0 + gx]  + w1 * lg->ly[b1 + gx] +
-                                 w2 * lg->ly[b2 + gx]  + w3 * lg->ly[b3 + gx]) >> 8);
-        knot_cb[gx] = (int16_t)((w0 * lg->scb[b0 + gx] + w1 * lg->scb[b1 + gx] +
-                                 w2 * lg->scb[b2 + gx] + w3 * lg->scb[b3 + gx]) >> 8);
-        knot_cr[gx] = (int16_t)((w0 * lg->scr[b0 + gx] + w1 * lg->scr[b1 + gx] +
-                                 w2 * lg->scr[b2 + gx] + w3 * lg->scr[b3 + gx]) >> 8);
+    int32_t out_v;
+    if ((uint32_t)(yv - 32u) <= 191u) {
+        /* Midtone [32..223]: Zf tone curve == 64/64 = 1.0 -> zero multiply */
+        out_v = (int32_t)yv + g;
+    } else {
+        uint32_t t = (yv < 32u) ? (yv << 1) : ((255u - yv) << 1);
+        int32_t delta = pfx_asr_s32(g * (int32_t)t + 32, 6u);
+        out_v = (int32_t)yv + delta;
     }
+    if (out_v < 0) return 0u;
+    if (out_v > 255) return 255u;
+    return (uint8_t)out_v;
+}
 
-    const uint32_t n_anc = ((s->width + 15u) >> 4) + 1u;
-    const uint32_t max_pos = (PFX_LEAK_GW - 1u) << 16;
-    const uint32_t step = s->leak_step_q16;
-    uint32_t pos = 0u;
-    for (uint32_t a = 0u; a < n_anc; ++a) {
-        uint32_t p = pos < max_pos ? pos : max_pos;
-        int32_t ix = (int32_t)(p >> 16);
-        int32_t tx = (int32_t)((p >> 8) & 255u);
-        int32_t tx2 = (tx * tx) >> 8;
-        int32_t tx3 = (tx2 * tx) >> 8;
-        int32_t kw0 = pfx_clamp_i32(((256 - 3 * tx + 3 * tx2 - tx3) * 43) >> 8, 0, 256);
-        int32_t kw1 = pfx_clamp_i32(((1024 - 6 * tx2 + 3 * tx3) * 43) >> 8, 0, 256);
-        int32_t kw2 = pfx_clamp_i32(((256 + 3 * tx + 3 * tx2 - 3 * tx3) * 43) >> 8, 0, 256);
-        int32_t kw3 = pfx_clamp_i32(256 - kw0 - kw1 - kw2, 0, 256);
-        uint32_t x0 = ix > 0 ? (uint32_t)(ix - 1) : 0u;
-        uint32_t x1 = (uint32_t)ix;
-        uint32_t x2 = ix + 1 < (int32_t)PFX_LEAK_GW ? (uint32_t)(ix + 1) : PFX_LEAK_GW - 1u;
-        uint32_t x3 = ix + 2 < (int32_t)PFX_LEAK_GW ? (uint32_t)(ix + 2) : PFX_LEAK_GW - 1u;
-        int32_t ly_v = (kw0 * knot_ly[x0] + kw1 * knot_ly[x1] + kw2 * knot_ly[x2] + kw3 * knot_ly[x3]) >> 8;
-        int32_t cb_v = (kw0 * knot_cb[x0] + kw1 * knot_cb[x1] + kw2 * knot_cb[x2] + kw3 * knot_cb[x3]) >> 8;
-        int32_t cr_v = (kw0 * knot_cr[x0] + kw1 * knot_cr[x1] + kw2 * knot_cr[x2] + kw3 * knot_cr[x3]) >> 8;
-        anc_ly[a] = (uint8_t)pfx_clamp_i32(ly_v, 0, 220);
-        anc_cb[a] = (int8_t)pfx_clamp_i32(cb_v, -96, 96);
-        anc_cr[a] = (int8_t)pfx_clamp_i32(cr_v, -96, 96);
-        pos += step;
+static inline void pfx_apply_grain_row(uint8_t *row_ptr, uint32_t w,
+                                       const int8_t *tile, uint32_t ox, uint32_t oy,
+                                       uint32_t row)
+{
+    const uint32_t tw_mask = PFX_FG_TILE_W - 1u;
+    const uint32_t th_mask = PFX_FG_TILE_H - 1u;
+    uint32_t gy = row + oy;
+    const int8_t *trow = tile + (uint32_t)(gy & th_mask) * PFX_FG_TILE_W;
+    uint32_t tx = (ox + ((gy >> 8) * PFX_FG_TILE_TWIST)) & tw_mask;
+    uint32_t x = 0u, rem = w;
+    while (rem > 0u) {
+        uint32_t seg = PFX_FG_TILE_W - tx;
+        if (seg > rem) seg = rem;
+        uint8_t *p = row_ptr + x;
+        const int8_t *g = trow + tx;
+        uint32_t i = 0u;
+        for (; i + 4u <= seg; i += 4u) {
+            p[i + 0u] = pfx_grain_pixel_zf(p[i + 0u], g[i + 0u]);
+            p[i + 1u] = pfx_grain_pixel_zf(p[i + 1u], g[i + 1u]);
+            p[i + 2u] = pfx_grain_pixel_zf(p[i + 2u], g[i + 2u]);
+            p[i + 3u] = pfx_grain_pixel_zf(p[i + 3u], g[i + 3u]);
+        }
+        for (; i < seg; ++i) p[i] = pfx_grain_pixel_zf(p[i], g[i]);
+        x += seg;
+        rem -= seg;
+        tx = (tx + seg) & tw_mask;
     }
 }
 
 /* ---- Quartz 7-Segment LED Date Stamp Setup ---- */
+
 static inline void pfx_date_plot(uint8_t *mask, int32_t x, int32_t y, uint8_t v)
 {
     if (x >= 0 && x < (int32_t)PFX_DATE_W && y >= 0 && y < (int32_t)PFX_DATE_H) {
@@ -432,7 +535,8 @@ static inline void pfx_date_blur(const uint8_t *src, uint8_t *dst, uint32_t mw)
         for (uint32_t y = 0u; y < PFX_DATE_H; ++y) {
             uint32_t u = y > 0u ? dst[(y - 1u) * PFX_DATE_W + x] : dst[x];
             uint32_t c = dst[y * PFX_DATE_W + x];
-            uint32_t d = y + 1u < PFX_DATE_H ? dst[(y + 1u) * PFX_DATE_W + x] : dst[(PFX_DATE_H - 1u) * PFX_DATE_W + x];
+            uint32_t d = y + 1u < PFX_DATE_H ? dst[(y + 1u) * PFX_DATE_W + x]
+                                             : dst[(PFX_DATE_H - 1u) * PFX_DATE_W + x];
             col_tmp[y] = (uint8_t)((u + 2u * c + d + 2u) >> 2);
         }
         for (uint32_t y = 0u; y < PFX_DATE_H; ++y) dst[y * PFX_DATE_W + x] = col_tmp[y];
@@ -447,10 +551,7 @@ static inline void pfx_build_date_stamp(PfxDsp *s)
     s->stamp_on = 0u;
     s->date_ready = 1u;
     if (!s->date || s->date >= PFX_DATE_COUNT || !s->dt.valid) return;
-
-    uint32_t iw = s->right > s->left ? s->right - s->left : 0u;
-    uint32_t ih = s->bottom > s->top ? s->bottom - s->top : 0u;
-    if (iw < 160u || ih < 120u) return;
+    if (s->width < 160u || s->height < 120u) return;
 
     char text[20];
     uint32_t n = 0u;
@@ -522,6 +623,7 @@ static inline void pfx_build_date_stamp(PfxDsp *s)
     pfx_date_blur(glow, glow, mw);
     pfx_date_blur(glow, glow, mw);
 
+    uint32_t iw = s->width, ih = s->height;
     uint32_t rot = (s->posture == 1u || s->posture == 2u) ? 1u : 0u;
     uint32_t up_w = rot ? ih : iw;
     uint32_t up_h = rot ? iw : ih;
@@ -542,63 +644,65 @@ static inline void pfx_build_date_stamp(PfxDsp *s)
     s->stamp_w = dst_w;
     s->stamp_h = dst_h;
     if (s->posture == 0u || s->posture >= 4u) {
-        s->stamp_x0 = s->right - margin - dst_w;
-        s->stamp_y0 = s->bottom - margin - dst_h;
+        s->stamp_x0 = iw - margin - dst_w;
+        s->stamp_y0 = ih - margin - dst_h;
         s->stamp_x1 = s->stamp_x0 + dst_w;
         s->stamp_y1 = s->stamp_y0 + dst_h;
     } else if (s->posture == 1u) {
-        s->stamp_x0 = s->left + margin;
-        s->stamp_y0 = s->bottom - margin - dst_w;
+        s->stamp_x0 = margin;
+        s->stamp_y0 = ih - margin - dst_w;
         s->stamp_x1 = s->stamp_x0 + dst_h;
         s->stamp_y1 = s->stamp_y0 + dst_w;
     } else if (s->posture == 2u) {
-        s->stamp_x0 = s->right - margin - dst_h;
-        s->stamp_y0 = s->top + margin;
+        s->stamp_x0 = iw - margin - dst_h;
+        s->stamp_y0 = margin;
         s->stamp_x1 = s->stamp_x0 + dst_h;
         s->stamp_y1 = s->stamp_y0 + dst_w;
     } else {
-        s->stamp_x0 = s->left + margin;
-        s->stamp_y0 = s->top + margin;
+        s->stamp_x0 = margin;
+        s->stamp_y0 = margin;
         s->stamp_x1 = s->stamp_x0 + dst_w;
         s->stamp_y1 = s->stamp_y0 + dst_h;
     }
     s->stamp_on = 1u;
 }
 
-/* ---- Symmetric 2D Causal+Anti-Causal 1st-Order IIR Blur ---- */
-static inline void pfx_iir2d_pass(uint16_t *grid, uint32_t gw, uint32_t gh, uint32_t pole256)
+/* ---- Symmetric 2D Causal+Anti-Causal 1st-Order IIR Blur (uint8_t storage, Q8 accumulator) ---- */
+
+static inline void pfx_iir2d_pass_u8(uint8_t *grid, uint32_t gw, uint32_t gh, uint32_t pole256)
 {
     uint32_t inv = 256u - pole256;
     for (uint32_t y = 0u; y < gh; ++y) {
-        uint16_t *row = grid + y * gw;
+        uint8_t *row = grid + y * gw;
         uint32_t acc = (uint32_t)row[0] << 8;
         for (uint32_t x = 1u; x < gw; ++x) {
             acc = (acc * pole256 + ((uint32_t)row[x] << 8) * inv + 128u) >> 8;
-            row[x] = (uint16_t)((acc + 128u) >> 8);
+            row[x] = (uint8_t)((acc + 128u) >> 8);
         }
         acc = (uint32_t)row[gw - 1u] << 8;
         for (uint32_t x = gw - 1u; x > 0u; --x) {
             acc = (acc * pole256 + ((uint32_t)row[x - 1u] << 8) * inv + 128u) >> 8;
-            row[x - 1u] = (uint16_t)((acc + 128u) >> 8);
+            row[x - 1u] = (uint8_t)((acc + 128u) >> 8);
         }
     }
     for (uint32_t x = 0u; x < gw; ++x) {
         uint32_t acc = (uint32_t)grid[x] << 8;
         for (uint32_t y = 1u; y < gh; ++y) {
-            uint16_t *cell = &grid[y * gw + x];
+            uint8_t *cell = &grid[y * gw + x];
             acc = (acc * pole256 + ((uint32_t)*cell << 8) * inv + 128u) >> 8;
-            *cell = (uint16_t)((acc + 128u) >> 8);
+            *cell = (uint8_t)((acc + 128u) >> 8);
         }
         acc = (uint32_t)grid[(gh - 1u) * gw + x] << 8;
         for (uint32_t y = gh - 1u; y > 0u; --y) {
-            uint16_t *cell = &grid[(y - 1u) * gw + x];
+            uint8_t *cell = &grid[(y - 1u) * gw + x];
             acc = (acc * pole256 + ((uint32_t)*cell << 8) * inv + 128u) >> 8;
-            *cell = (uint16_t)((acc + 128u) >> 8);
+            *cell = (uint8_t)((acc + 128u) >> 8);
         }
     }
 }
 
 /* ---- Public API ---- */
+
 static inline int pfx_needs_pass1(const PfxDsp *s)
 {
     return s && s->width && s->mist != PFX_MIST_OFF;
@@ -609,98 +713,131 @@ static inline uint32_t pfx_pass1_step(const PfxDsp *s)
     return (s && s->width) ? s->pass1_step : 0u;
 }
 
+static inline uint32_t pfx_pass1_first(const PfxDsp *s)
+{
+    return (s && s->width) ? s->pass1_offset : 0u;
+}
+
+/* Only the Date Stamp touches Cb/Cr; Mist/HDF & Zf Grain are 100% Y-only! */
 static inline int pfx_needs_chroma(const PfxDsp *s)
 {
     if (!s || !s->width) return 0;
-    return (s->border || s->falloff || s->mist || s->leak_on || s->stamp_on || s->grain_do_uv) ? 1 : 0;
+    return s->stamp_on ? 1 : 0;
+}
+
+/* True only for strips overlapping the small Date Stamp bounding box (~3% of photo rows). */
+static inline int pfx_range_needs_chroma(const PfxDsp *s, uint32_t first, uint32_t rows)
+{
+    if (!s || !s->width || !s->stamp_on || !rows) return 0;
+    return (first < s->stamp_y1 && first + rows > s->stamp_y0) ? 1 : 0;
+}
+
+/* Compute optimal strip height starting at `first` so non-stamp rows use full 32-row Y-only! */
+static inline uint32_t pfx_strip_rows(const PfxDsp *s, uint32_t first, int *out_need_c)
+{
+    if (!s || !s->width || first >= s->height) {
+        if (out_need_c) *out_need_c = 0;
+        return 0u;
+    }
+    uint32_t rem = s->height - first;
+    if (!s->stamp_on || first >= s->stamp_y1) {
+        if (out_need_c) *out_need_c = 0;
+        return rem < PFX_ROWS_Y_ONLY ? rem : PFX_ROWS_Y_ONLY;
+    }
+    if (first < s->stamp_y0) {
+        uint32_t until = s->stamp_y0 - first;
+        uint32_t rows = until < PFX_ROWS_Y_ONLY ? until : PFX_ROWS_Y_ONLY;
+        if (out_need_c) *out_need_c = 0;
+        return rows < rem ? rows : rem;
+    }
+    uint32_t until_end = s->stamp_y1 - first;
+    uint32_t rows = until_end < PFX_ROWS_YC ? until_end : PFX_ROWS_YC;
+    if (out_need_c) *out_need_c = 1;
+    return rows < rem ? rows : rem;
+}
+
+static inline int pfx_is_noop(const PfxDsp *s)
+{
+    if (!s || !s->width) return 1;
+    return (!s->grain_level && !s->mist && !s->stamp_on) ? 1 : 0;
 }
 
 static inline void pfx_begin_ex(PfxDsp *s, uint32_t width, uint32_t height,
                                 uint32_t posture, uint32_t seed,
-                                PfxSettings fx, PfxDateTime dt)
+                                PfxSettings fx, PfxDateTime dt,
+                                PfxGrainBakeScratch *bake_scratch)
 {
     if (!s) return;
     s->width = 0u;
-    if (!width || (width & 1u) || width > PFX_WIDTH || !height || height > 65535u ||
-        fx.grain >= PFX_GRAIN_COUNT || fx.mist >= PFX_MIST_COUNT ||
-        fx.vignette >= PFX_VIG_COUNT || fx.border >= PFX_BORDER_COUNT ||
-        fx.leak >= PFX_LEAK_COUNT || fx.date >= PFX_DATE_COUNT) return;
+    if (!width || (width & 1u) || width > PFX_WIDTH || !height || height > PFX_MAX_HEIGHT ||
+        fx.grain_level >= PFX_GRAIN_LEVEL_COUNT || fx.grain_size >= PFX_GRAIN_SIZE_COUNT ||
+        fx.mist >= PFX_MIST_COUNT || fx.date >= PFX_DATE_COUNT) return;
 
     s->width = width;
     s->height = height;
     s->posture = posture;
     s->seed = seed ? seed : UINT32_C(0xc513fa01);
     s->next = 0u;
+    s->grain_level = fx.grain_level;
+    s->grain_size = fx.grain_size;
     s->mist = fx.mist;
-    s->grain = fx.grain;
-    s->leak = fx.leak;
     s->date = fx.date;
-    s->border = fx.border;
     s->dt = dt;
     s->stamp_on = 0u;
     s->date_ready = 0u;
-    s->leak_on = 0u;
-    s->grain_hi_res = 0u;
-    s->grain_do_uv = 0u;
-    s->leak_step_q16 = 0u;
 
-    s->cell_shift = (width >= 1024u) ? 5u : ((width >= 320u) ? 4u : 3u);
-    s->pass1_step = 1u << (s->cell_shift - 1u);
-    s->gw = (width + (1u << s->cell_shift) - 1u) >> s->cell_shift;
-    s->gh = (height + (1u << s->cell_shift) - 1u) >> s->cell_shift;
+    /* 16x16 cell grid when max(w, h) >= 1024 (8x8 for >= 320, 4x4 for tiny test images).
+     * Sample the vertical midpoint row of each cell (1 row/cell -> only 8 Pass-1 READs for 5568x3712!). */
+    uint32_t max_dim = width > height ? width : height;
+    s->cell_shift = (max_dim >= 1024u) ? 4u : ((max_dim >= 320u) ? 3u : 2u);
+    uint32_t cell = 1u << s->cell_shift;
+    s->pass1_step = cell;
+    s->pass1_offset = (cell >> 1) < height ? (cell >> 1) : 0u;
+    s->gw = (width + cell - 1u) >> s->cell_shift;
+    s->gh = (height + cell - 1u) >> s->cell_shift;
     if (s->gw > PFX_MAX_GW || s->gh > PFX_MAX_GH) { s->width = 0u; return; }
     s->pass1_rows_seen = 0u;
+
     if (s->mist) {
         for (uint32_t i = 0u; i < s->gw * s->gh; ++i) s->core[i] = 0u;
+        const int is_hdf = (s->mist == PFX_MIST_HDF_SOFT || s->mist == PFX_MIST_HDF_STRONG);
+        const uint32_t thresh = is_hdf ? 152u : 172u;
+        const uint32_t span = 255u - thresh;
+        const uint32_t denom = span * span;
+        for (uint32_t p = 0u; p < 256u; ++p) {
+            if (p <= thresh) {
+                s->energy_lut[p] = 0u;
+            } else {
+                uint32_t a = p - thresh;
+                uint32_t e = (a * a * 255u + (denom >> 1)) / denom;
+                s->energy_lut[p] = (uint8_t)(e > 255u ? 255u : e);
+            }
+        }
         switch (s->mist) {
-        case PFX_MIST_WHITE_25:  s->mist_alpha = 56u;  break;
-        case PFX_MIST_WHITE_50:  s->mist_alpha = 104u; break;
-        case PFX_MIST_WHITE_100: s->mist_alpha = 152u; break;
-        case PFX_MIST_BLACK_25:  s->mist_alpha = 88u;  break;
-        case PFX_MIST_BLACK_50:  s->mist_alpha = 152u; break;
-        case PFX_MIST_BLACK_100: s->mist_alpha = 216u; break;
-        case PFX_MIST_HDF_LO:    s->mist_alpha = 200u; break;
-        case PFX_MIST_HDF_MD:    s->mist_alpha = 228u; break;
-        case PFX_MIST_HDF_HI:    s->mist_alpha = 246u; break;
-        default: s->mist_alpha = 0u; break;
+        case PFX_MIST_BLACK_SOFT:   s->mist_alpha = 120u; break;
+        case PFX_MIST_BLACK_STRONG: s->mist_alpha = 196u; break;
+        case PFX_MIST_HDF_SOFT:     s->mist_alpha = 200u; break;
+        case PFX_MIST_HDF_STRONG:   s->mist_alpha = 236u; break;
+        default:                    s->mist_alpha = 0u;   break;
         }
     } else {
         s->mist_alpha = 0u;
     }
 
-    s->falloff = fx.vignette == 2u ? 146u : fx.vignette * 70u;
-    if (s->falloff) {
-        for (uint32_t i = 0u; i < width / 2u; ++i)
-            s->x2[i] = (uint8_t)pfx_axis2(i, width / 2u);
+    if (s->grain_level && !pfx_fg_ensure_tile(s, bake_scratch)) {
+        s->width = 0u;
+        return;
     }
 
-    s->left = s->top = 0u;
-    s->right = width;
-    s->bottom = height;
-    s->paper = fx.border == 3u ? 12u : 248u;
-    if (fx.border) {
-        uint32_t short_side = width < height ? width : height;
-        uint32_t per_mille = fx.border == 1u ? 26u : (fx.border == 2u ? 43u : 12u);
-        uint32_t narrow = (short_side * per_mille + 500u) / 1000u;
-        uint32_t wide = (short_side * 155u + 500u) / 1000u;
-        if (!narrow) narrow = 1u;
-        if (wide < narrow) wide = narrow;
-        uint32_t side = fx.border == 2u ? (posture < 4u ? posture : 0u) : 4u;
-        s->left = ((side == 1u ? wide : narrow) + 1u) & ~1u;
-        s->right = width - (((side == 2u ? wide : narrow) + 1u) & ~1u);
-        s->top = side == 3u ? wide : narrow;
-        s->bottom = height - (side == 0u ? wide : narrow);
-    }
-
-    if (s->grain) pfx_init_grain(s);
-    if (s->leak) pfx_init_leak(s);
+    /* Build date stamp immediately when no Pass 1 (u.wide) is needed */
     if (!s->mist && s->date) pfx_build_date_stamp(s);
 }
 
 static inline void pfx_begin(PfxDsp *s, uint32_t width, uint32_t height,
-                             uint32_t posture, uint32_t seed, PfxSettings fx)
+                             uint32_t posture, uint32_t seed, PfxSettings fx,
+                             PfxGrainBakeScratch *bake_scratch)
 {
-    pfx_begin_ex(s, width, height, posture, seed, fx, (PfxDateTime){0});
+    pfx_begin_ex(s, width, height, posture, seed, fx, (PfxDateTime){0}, bake_scratch);
 }
 
 static inline void pfx_pass1_rows(PfxDsp *s, const uint8_t *y,
@@ -713,9 +850,8 @@ static inline void pfx_pass1_rows(PfxDsp *s, const uint8_t *y,
     const uint32_t shift = s->cell_shift;
     const uint32_t cell = 1u << shift;
     const uint32_t gw = s->gw;
-    const uint32_t x_step = (cell >= 16u) ? 4u : 2u;
-    const int is_white = (s->mist >= PFX_MIST_WHITE_25 && s->mist <= PFX_MIST_WHITE_100);
-    const int is_hdf   = (s->mist >= PFX_MIST_HDF_LO && s->mist <= PFX_MIST_HDF_HI);
+    const uint32_t x_step = (cell >= 16u) ? 4u : ((cell >= 8u) ? 2u : 1u);
+    const uint8_t *lut = s->energy_lut;
 
     for (uint32_t i = 0u; i < rows; ++i) {
         uint32_t r = first + i * every;
@@ -723,35 +859,27 @@ static inline void pfx_pass1_rows(PfxDsp *s, const uint8_t *y,
         uint32_t by = r >> shift;
         if (by >= s->gh) by = s->gh - 1u;
         const uint8_t *yr = y + i * stride;
-        uint16_t *crow = s->core + by * gw;
-        uint32_t is_second = ((r & (cell - 1u)) != 0u) ? 1u : 0u;
+        uint8_t *crow = s->core + by * gw;
 
         for (uint32_t bx = 0u; bx < gw; ++bx) {
             uint32_t x0 = bx << shift;
             uint32_t x1 = x0 + cell;
             if (x1 > s->width) x1 = s->width;
-            uint32_t sum = 0u, cnt = 0u;
+            uint32_t sum = 0u, peak = 0u, cnt = 0u;
             for (uint32_t x = x0; x < x1; x += x_step) {
-                uint32_t p = yr[x];
-                uint32_t e;
-                if (is_white) {
-                    e = (p * p + 127u) >> 8;
-                } else if (is_hdf) {
-                    uint32_t a = p > 112u ? p - 112u : 0u;
-                    e = (a * a * 255u + 10224u) / 20449u;
-                    if (e > 255u) e = 255u;
-                } else {
-                    uint32_t a = p > 128u ? p - 128u : 0u;
-                    e = (a * a + 31u) >> 6;
-                    if (e > 255u) e = 255u;
-                }
+                uint32_t e = lut[yr[x]];
                 sum += e;
+                if (e > peak) peak = e;
                 ++cnt;
             }
-            uint32_t q8 = cnt ? ((sum << 8) / cnt) : 0u;
-            if (q8 > 65280u) q8 = 65280u;
-            if (is_second) crow[bx] = (uint16_t)((crow[bx] + q8 + 1u) >> 1);
-            else crow[bx] = (uint16_t)q8;
+            /* Fast zero-skip + peak-aware blend (3*avg + peak)/4 */
+            if (!peak) {
+                crow[bx] = 0u;
+            } else {
+                uint32_t avg = (cnt == 4u) ? ((sum + 2u) >> 2) : ((sum + (cnt >> 1)) / cnt);
+                uint32_t val = (3u * avg + peak + 2u) >> 2;
+                crow[bx] = (uint8_t)(val > 255u ? 255u : val);
+            }
         }
         ++s->pass1_rows_seen;
     }
@@ -762,17 +890,17 @@ static inline void pfx_finish_pass1(PfxDsp *s)
     if (!s || !s->width) return;
     if (s->mist) {
         const uint32_t gw = s->gw, gh = s->gh;
-        const int is_hdf = (s->mist >= PFX_MIST_HDF_LO && s->mist <= PFX_MIST_HDF_HI);
+        const int is_hdf = (s->mist == PFX_MIST_HDF_SOFT || s->mist == PFX_MIST_HDF_STRONG);
         if (is_hdf) {
-            uint32_t tier = s->mist - PFX_MIST_HDF_LO;
-            uint32_t pole_c = (gw >= 140u) ? (122u + tier * 10u) : (96u + tier * 12u);
-            uint32_t pole_w = (gw >= 140u) ? (168u + tier * 10u) : (136u + tier * 12u);
-            uint32_t k_core = (tier == 0u) ? 260u : (tier == 1u ? 440u : 680u);
-            uint32_t k_wide = (tier == 0u) ? 420u : (tier == 1u ? 820u : 1440u);
+            uint32_t strong = (s->mist == PFX_MIST_HDF_STRONG) ? 1u : 0u;
+            uint32_t pole_c = (gw >= 240u) ? (strong ? 182u : 168u) : (strong ? 136u : 122u);
+            uint32_t pole_w = (gw >= 240u) ? (strong ? 216u : 204u) : (strong ? 172u : 156u);
+            uint32_t k_core = strong ? 540u : 300u;
+            uint32_t k_wide = strong ? 1040u : 520u;
             uint32_t wgw = (gw + 1u) >> 1;
             uint32_t wgh = (gh + 1u) >> 1;
 
-            pfx_iir2d_pass(s->core, gw, gh, pole_c);
+            pfx_iir2d_pass_u8(s->core, gw, gh, pole_c);
             for (uint32_t ky = 0u; ky < wgh; ++ky) {
                 uint32_t by0 = ky << 1;
                 uint32_t by1 = by0 + 1u < gh ? by0 + 1u : gh - 1u;
@@ -781,251 +909,143 @@ static inline void pfx_finish_pass1(PfxDsp *s)
                     uint32_t bx1 = bx0 + 1u < gw ? bx0 + 1u : gw - 1u;
                     uint32_t v = (uint32_t)s->core[by0 * gw + bx0] + s->core[by0 * gw + bx1] +
                                  s->core[by1 * gw + bx0] + s->core[by1 * gw + bx1];
-                    s->u.wide[ky * wgw + kx] = (uint16_t)((v + 2u) >> 2);
+                    s->u.wide[ky * wgw + kx] = (uint8_t)((v + 2u) >> 2);
                 }
             }
-            pfx_iir2d_pass(s->core, gw, gh, pole_c);
-            pfx_iir2d_pass(s->u.wide, wgw, wgh, pole_w);
-            pfx_iir2d_pass(s->u.wide, wgw, wgh, pole_w);
+            pfx_iir2d_pass_u8(s->core, gw, gh, pole_c);
+            pfx_iir2d_pass_u8(s->u.wide, wgw, wgh, pole_w);
+            pfx_iir2d_pass_u8(s->u.wide, wgw, wgh, pole_w);
 
             for (uint32_t by = 0u; by < gh; ++by) {
                 uint32_t ky = by >> 1;
-                uint32_t kyo = ((by & 1u) == 0u) ? (ky > 0u ? ky - 1u : 0u) : (ky + 1u < wgh ? ky + 1u : wgh - 1u);
-                uint16_t *crow = s->core + by * gw;
-                const uint16_t *wr0 = s->u.wide + ky * wgw;
-                const uint16_t *wr1 = s->u.wide + kyo * wgw;
+                uint32_t kyo = ((by & 1u) == 0u) ? (ky > 0u ? ky - 1u : 0u)
+                                                 : (ky + 1u < wgh ? ky + 1u : wgh - 1u);
+                uint8_t *crow = s->core + by * gw;
+                const uint8_t *wr0 = s->u.wide + ky * wgw;
+                const uint8_t *wr1 = s->u.wide + kyo * wgw;
                 for (uint32_t bx = 0u; bx < gw; ++bx) {
                     uint32_t kx = bx >> 1;
-                    uint32_t kxo = ((bx & 1u) == 0u) ? (kx > 0u ? kx - 1u : 0u) : (kx + 1u < wgw ? kx + 1u : wgw - 1u);
-                    uint32_t wv = ((uint32_t)wr0[kx] * 9u + wr0[kxo] * 3u + wr1[kx] * 3u + wr1[kxo] + 8u) >> 4;
+                    uint32_t kxo = ((bx & 1u) == 0u) ? (kx > 0u ? kx - 1u : 0u)
+                                                     : (kx + 1u < wgw ? kx + 1u : wgw - 1u);
+                    uint32_t wv = ((uint32_t)wr0[kx] * 9u + wr0[kxo] * 3u +
+                                   wr1[kx] * 3u + wr1[kxo] + 8u) >> 4;
                     uint32_t raw = ((uint32_t)crow[bx] * k_core + wv * k_wide + 128u) >> 8;
-                    uint32_t fused = (uint32_t)(((uint64_t)raw * 65280u) / (raw + 36000u));
-                    crow[bx] = (uint16_t)(fused > 65280u ? 65280u : fused);
+                    if (!raw) {
+                        crow[bx] = 0u;
+                    } else {
+                        uint32_t fused = (raw * 255u + ((raw + 141u) >> 1)) / (raw + 141u);
+                        if (fused > 255u) fused = 255u;
+                        uint32_t wa = (fused * s->mist_alpha + 128u) >> 8;
+                        crow[bx] = (uint8_t)(wa > 255u ? 255u : wa);
+                    }
                 }
             }
         } else {
-            uint32_t pole = (gw >= 140u) ? 148u : 112u;
-            pfx_iir2d_pass(s->core, gw, gh, pole);
-            pfx_iir2d_pass(s->core, gw, gh, pole);
+            uint32_t pole = (gw >= 240u) ? 180u : 132u;
+            pfx_iir2d_pass_u8(s->core, gw, gh, pole);
+            pfx_iir2d_pass_u8(s->core, gw, gh, pole);
+            for (uint32_t i = 0u; i < gw * gh; ++i) {
+                uint32_t c = s->core[i];
+                s->core[i] = c ? (uint8_t)((c * s->mist_alpha + 128u) >> 8) : 0u;
+            }
         }
     }
     if (s->date && !s->date_ready) pfx_build_date_stamp(s);
 }
 
-/* ---- Pass 2 Row Processing (Strip-Height Invariant, Optional c == NULL for B&W Grain) ---- */
-static inline void pfx_process(PfxDsp *s, uint8_t *y, uint8_t *c,
-                               uint32_t first, uint32_t rows, uint32_t stride)
+/* ---- Pass 2 Row Processing (Decoupled Cell-Skipped Mist + Unrolled Grain + BBox Stamp) ---- */
+
+static inline void pfx_apply_mist_row(uint8_t *yp, uint32_t w,
+                                      const uint8_t *diff_row, uint32_t gw, uint32_t shift)
 {
-    if (!s || !s->width || !y || first != s->next || first > s->height ||
-        !rows || rows > PFX_ROWS || rows > s->height - first ||
-        stride < s->width || stride > UINT32_MAX / PFX_ROWS) return;
-    if (!c && pfx_needs_chroma(s)) return;
-    s->next += rows;
+    const uint32_t cell = 1u << shift;
+    const uint32_t half = cell >> 1;
 
-    const uint32_t w = s->width, h = s->height;
-    const uint32_t n = w >> 1;
-    const uint32_t shift = s->cell_shift;
-    const uint32_t gw = s->gw, gh = s->gh;
-    const uint32_t wx_step = 512u >> shift; /* per pixel-pair step in Q8 cell coords */
-    const int is_white = (s->mist >= PFX_MIST_WHITE_25 && s->mist <= PFX_MIST_WHITE_100);
-    const int is_hdf   = (s->mist >= PFX_MIST_HDF_LO && s->mist <= PFX_MIST_HDF_HI);
-    const int do_chroma = (c != 0);
-
-    for (uint32_t j = 0u; j < rows; ++j) {
-        const uint32_t row = first + j;
-        uint8_t *yp = y + j * stride;
-        uint8_t *cp = do_chroma ? (c + j * stride) : 0;
-        const int frame_row = (row < s->top || row >= s->bottom);
-
-        /* Precompute diffusion vertical-lerp row (<= 188 elements) */
-        uint16_t diff_row[PFX_MAX_GW + 1u];
-        if (s->mist) {
-            uint32_t y_pos = (row << 8) >> shift;
-            uint32_t ry = y_pos > 128u ? y_pos - 128u : 0u;
-            uint32_t gy0 = ry >> 8;
-            if (gy0 >= gh) gy0 = gh - 1u;
-            uint32_t gy1 = gy0 + 1u < gh ? gy0 + 1u : gh - 1u;
-            uint32_t wy = ry & 255u, iwy = 256u - wy;
-            const uint16_t *dr0 = s->core + gy0 * gw;
-            const uint16_t *dr1 = s->core + gy1 * gw;
-            for (uint32_t gx = 0u; gx < gw; ++gx)
-                diff_row[gx] = (uint16_t)((dr0[gx] * iwy + dr1[gx] * wy + 128u) >> 8);
-            diff_row[gw] = diff_row[gw - 1u];
+    /* Left half-cell [0 .. half): constant diff_row[0] */
+    uint32_t wa0 = diff_row[0];
+    uint32_t x = 0u;
+    uint32_t left_end = half < w ? half : w;
+    if (wa0) {
+        for (; x < left_end; ++x) {
+            uint32_t p = yp[x];
+            yp[x] = (uint8_t)(p + ((wa0 * (255u - p) + 128u) >> 8));
         }
+    } else {
+        x = left_end;
+    }
 
-        /* Precompute 16-pixel Light Leak anchors for this row */
-        int leak_row_active = 0;
-        uint8_t anc_ly[PFX_LEAK_ANC_MAX];
-        int8_t  anc_cb[PFX_LEAK_ANC_MAX], anc_cr[PFX_LEAK_ANC_MAX];
-        const PfxLeakGrid *lg = &s->leak_grid;
-        if (s->leak_on && row >= lg->y_min && row <= lg->y_max) {
-            uint32_t vy_q8 = (row * (PFX_LEAK_GH - 1u) * 256u) / (h > 1u ? h - 1u : 1u);
-            int32_t iy = (int32_t)(vy_q8 >> 8);
-            int32_t t = (int32_t)(vy_q8 & 255u);
-            int32_t t2 = (t * t) >> 8;
-            int32_t t3 = (t2 * t) >> 8;
-            int32_t lw[4];
-            lw[0] = pfx_clamp_i32(((256 - 3 * t + 3 * t2 - t3) * 43) >> 8, 0, 256);
-            lw[1] = pfx_clamp_i32(((1024 - 6 * t2 + 3 * t3) * 43) >> 8, 0, 256);
-            lw[2] = pfx_clamp_i32(((256 + 3 * t + 3 * t2 - 3 * t3) * 43) >> 8, 0, 256);
-            lw[3] = pfx_clamp_i32(256 - lw[0] - lw[1] - lw[2], 0, 256);
-            uint32_t lgy[4];
-            for (int k = 0; k < 4; ++k) {
-                int32_t q = iy + k - 1;
-                if (q < 0) q = 0;
-                if (q >= (int32_t)PFX_LEAK_GH) q = (int32_t)PFX_LEAK_GH - 1;
-                lgy[k] = (uint32_t)q;
-                if (lg->row_nz[q]) leak_row_active = 1;
-            }
-            if (leak_row_active) pfx_leak_eval_row(s, lgy, lw, anc_ly, anc_cb, anc_cr);
-        }
-
-        uint32_t y2 = s->falloff ? pfx_axis2(row, h) : 0u;
-
-        /* Stateless per-row multi-scale grain offsets (100% strip-height invariant) */
-        uint32_t gh_fine = 0u, gh_med = 0u, gh_macro = 0u, gh_uv = 0u;
-        if (s->grain) {
-            uint32_t hf = pfx_hash32(s->seed ^ (row * UINT32_C(0x9e3779b1)));
-            uint32_t hm = pfx_hash32(s->seed ^ ((row >> 1) * UINT32_C(0x85ebca6b)) ^ UINT32_C(0x13579bdf));
-            uint32_t crow2 = s->grain_hi_res ? (row >> 2) : (row >> 1);
-            uint32_t hc = pfx_hash32(s->seed ^ (crow2 * UINT32_C(0xc2b2ae35)) ^ UINT32_C(0x27d4eb2f));
-            gh_fine  = hf & PFX_GRAIN_MASK;
-            gh_med   = hm & PFX_GRAIN_MASK;
-            gh_macro = hc & PFX_GRAIN_MASK;
-            gh_uv    = (hm >> 16) & PFX_GRAIN_MASK;
-        }
-
-        int stamp_row = (s->stamp_on && row >= s->stamp_y0 && row < s->stamp_y1);
-
-        /* Running cell position for diffusion (zero shifts per pixel pair) */
-        uint32_t d_pos = 0u;
-        for (uint32_t i = 0u; i < n; ++i) {
-            uint32_t x = i << 1;
-            if (frame_row || x < s->left || x >= s->right) {
-                yp[x] = yp[x + 1u] = (uint8_t)s->paper;
-                if (cp) cp[x] = cp[x + 1u] = 128u;
-                d_pos += wx_step;
-                continue;
-            }
-
-            int32_t a = yp[x], b = yp[x + 1u];
-            int32_t cb = cp ? cp[x] : 128, cr = cp ? cp[x + 1u] : 128;
-            uint32_t chroma_keep = 256u;
-
-            /* 1. Optical Diffusion (bilinear from pre-blended diff_row[]) */
-            if (s->mist) {
-                uint32_t rx = d_pos > 128u ? d_pos - 128u : 0u;
-                uint32_t gx0 = rx >> 8;
-                if (gx0 >= gw) gx0 = gw - 1u;
-                uint32_t wx = rx & 255u;
-                uint32_t d0 = diff_row[gx0], d1 = diff_row[gx0 + 1u];
-                uint32_t bloom_q8 = (d0 * (256u - wx) + d1 * wx + 128u) >> 8;
-                uint32_t bloom = (bloom_q8 + 128u) >> 8;
-                uint32_t wa = (bloom * s->mist_alpha + 128u) >> 8;
-                if (wa > 255u) wa = 255u;
+    /* Interior cell-center spans [half + bx*cell .. half + (bx+1)*cell): zero-bloom skip! */
+    for (uint32_t bx = 0u; bx < gw && x < w; ++bx) {
+        uint32_t seg = cell;
+        if (x + seg > w) seg = w - x;
+        uint32_t d0 = diff_row[bx];
+        uint32_t d1 = diff_row[bx + 1u];
+        if (d0 | d1) {
+            int32_t wa_q = (int32_t)d0 << shift;
+            int32_t step = (int32_t)d1 - (int32_t)d0;
+            uint32_t rnd = half;
+            uint8_t *dst = yp + x;
+            for (uint32_t k = 0u; k < seg; ++k) {
+                uint32_t wa = (uint32_t)((wa_q + (int32_t)rnd) >> shift);
                 if (wa) {
-                    a += (int32_t)((wa * (uint32_t)(255 - a) + 128u) >> 8);
-                    b += (int32_t)((wa * (uint32_t)(255 - b) + 128u) >> 8);
-                    uint32_t desat = is_white ? (wa >> 1) : (is_hdf ? (wa >> 2) : (wa >> 3));
-                    if (desat < chroma_keep) chroma_keep -= desat;
+                    uint32_t p = dst[k];
+                    dst[k] = (uint8_t)(p + ((wa * (255u - p) + 128u) >> 8));
                 }
-                d_pos += wx_step;
+                wa_q += step;
             }
+        }
+        x += seg;
+    }
+}
 
-            /* 2. Random Light Leak (linear lerp between 16px B-spline anchors) */
-            if (leak_row_active) {
-                uint32_t seg = i >> 3;
-                uint32_t f = i & 7u;
-                uint32_t fi = 8u - f;
-                int32_t ly_v = ((int32_t)anc_ly[seg] * (int32_t)fi + (int32_t)anc_ly[seg + 1u] * (int32_t)f + 4) >> 3;
-                if (ly_v > 0) {
-                    int32_t cb_v = ((int32_t)anc_cb[seg] * (int32_t)fi + (int32_t)anc_cb[seg + 1u] * (int32_t)f) >> 3;
-                    int32_t cr_v = ((int32_t)anc_cr[seg] * (int32_t)fi + (int32_t)anc_cr[seg + 1u] * (int32_t)f) >> 3;
-                    a += ((255 - a) * ly_v + 128) >> 8;
-                    b += ((255 - b) * ly_v + 128) >> 8;
-                    cb += cb_v;
-                    cr += cr_v;
+static inline void pfx_apply_stamp_row(const PfxDsp *s, uint8_t *yp, uint8_t *cp, uint32_t row)
+{
+    uint32_t x0 = s->stamp_x0 & ~1u;
+    uint32_t x1 = (s->stamp_x1 + 1u) & ~1u;
+    if (x1 > s->width) x1 = s->width;
+    const uint32_t dy = row - s->stamp_y0;
+
+    for (uint32_t x = x0; x < x1; x += 2u) {
+        int32_t a = yp[x], b = yp[x + 1u];
+        int32_t cb = cp ? cp[x] : 128, cr = cp ? cp[x + 1u] : 128;
+        int dirty = 0;
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            uint32_t px = x + k;
+            if (px < s->stamp_x0 || px >= s->stamp_x1) continue;
+            uint32_t dx = px - s->stamp_x0;
+            uint32_t u_dst, v_dst;
+            if (s->posture == 0u || s->posture >= 4u) {
+                u_dst = dx; v_dst = dy;
+            } else if (s->posture == 1u) {
+                u_dst = dy; v_dst = (s->stamp_h - 1u) - dx;
+            } else if (s->posture == 2u) {
+                u_dst = (s->stamp_w - 1u) - dy; v_dst = dx;
+            } else {
+                u_dst = (s->stamp_w - 1u) - dx; v_dst = (s->stamp_h - 1u) - dy;
+            }
+            uint32_t sx = (u_dst * s->stamp_mw) / s->stamp_w;
+            uint32_t sy = (v_dst * PFX_DATE_H) / s->stamp_h;
+            if (sx >= s->stamp_mw) sx = s->stamp_mw - 1u;
+            if (sy >= PFX_DATE_H) sy = PFX_DATE_H - 1u;
+            uint32_t midx = sy * PFX_DATE_W + sx;
+            uint32_t gm = s->u.date.glow[midx];
+            uint32_t cm = s->u.date.mask[midx];
+            if (gm || cm) {
+                int32_t *lv = (k == 0u) ? &a : &b;
+                if (gm) {
+                    *lv += (int32_t)((gm * 130u) >> 8);
+                    cb = (cb * (256 - (int32_t)gm / 2) + 72 * ((int32_t)gm / 2)) >> 8;
+                    cr = (cr * (256 - (int32_t)gm / 2) + 232 * ((int32_t)gm / 2)) >> 8;
                 }
-            }
-
-            /* 3. Optical Vignette */
-            if (s->falloff) {
-                uint32_t d = y2 + s->x2[i];
-                uint32_t keep = 256u - ((d * d * s->falloff + 131072u) >> 18);
-                a = (a * (int32_t)keep + 128) >> 8;
-                b = (b * (int32_t)keep + 128) >> 8;
-                chroma_keep = (chroma_keep * keep + 128u) >> 8;
-            }
-
-            if (cp && chroma_keep < 256u) {
-                int32_t neutral = (int32_t)(256u - chroma_keep) * 128;
-                cb = (cb * (int32_t)chroma_keep + neutral + 128) >> 8;
-                cr = (cr * (int32_t)chroma_keep + neutral + 128) >> 8;
-            }
-
-            /* 4. Multi-Scale Silver-Salt Film Grain (zero division) */
-            if (s->grain) {
-                int32_t fine0 = s->grain_tile[(x + gh_fine) & PFX_GRAIN_MASK];
-                int32_t fine1 = s->grain_tile[(x + 1u + gh_fine) & PFX_GRAIN_MASK];
-                int32_t med   = s->grain_tile[(i + gh_med) & PFX_GRAIN_MASK];
-                uint32_t mac_x = s->grain_hi_res ? (x >> 2) : (x >> 1);
-                int32_t macro = s->grain_tile[(mac_x + gh_macro) & PFX_GRAIN_MASK];
-                int32_t cm = (med + macro) * 2;
-                int32_t n0 = ((fine0 + cm) * 51) >> 8;
-                int32_t n1 = ((fine1 + cm) * 51) >> 8;
-                int32_t ea = s->hd_luma[pfx_clamp_u8(a) >> 2];
-                int32_t eb = s->hd_luma[pfx_clamp_u8(b) >> 2];
-                a += (n0 * ea) >> 7;
-                b += (n1 * eb) >> 7;
-                if (cp && s->grain_do_uv) {
-                    int32_t ym = (a + b) >> 1;
-                    int32_t eu = s->hd_chroma[pfx_clamp_u8(ym) >> 2];
-                    int32_t ncb = s->grain_tile[(i + gh_uv) & PFX_GRAIN_MASK];
-                    int32_t ncr = s->grain_tile[(i + 173u + gh_uv) & PFX_GRAIN_MASK];
-                    cb += (ncb * eu) >> 7;
-                    cr += (ncr * eu) >> 7;
+                if (cm) {
+                    *lv = (*lv * (256 - (int32_t)cm) + 245 * (int32_t)cm) >> 8;
+                    cb = (cb * (256 - (int32_t)cm) + 48 * (int32_t)cm) >> 8;
+                    cr = (cr * (256 - (int32_t)cm) + 224 * (int32_t)cm) >> 8;
                 }
+                dirty = 1;
             }
-
-            /* 5. Quartz 7-Segment LED Date Stamp */
-            if (stamp_row && x + 1u >= s->stamp_x0 && x < s->stamp_x1) {
-                for (uint32_t k = 0u; k < 2u; ++k) {
-                    uint32_t px = x + k;
-                    if (px < s->stamp_x0 || px >= s->stamp_x1) continue;
-                    uint32_t dx = px - s->stamp_x0, dy = row - s->stamp_y0;
-                    uint32_t u_dst, v_dst;
-                    if (s->posture == 0u || s->posture >= 4u) {
-                        u_dst = dx; v_dst = dy;
-                    } else if (s->posture == 1u) {
-                        u_dst = dy; v_dst = (s->stamp_h - 1u) - dx;
-                    } else if (s->posture == 2u) {
-                        u_dst = (s->stamp_w - 1u) - dy; v_dst = dx;
-                    } else {
-                        u_dst = (s->stamp_w - 1u) - dx; v_dst = (s->stamp_h - 1u) - dy;
-                    }
-                    uint32_t sx = (u_dst * s->stamp_mw) / s->stamp_w;
-                    uint32_t sy = (v_dst * PFX_DATE_H) / s->stamp_h;
-                    if (sx >= s->stamp_mw) sx = s->stamp_mw - 1u;
-                    if (sy >= PFX_DATE_H) sy = PFX_DATE_H - 1u;
-                    uint32_t midx = sy * PFX_DATE_W + sx;
-                    uint32_t gm = s->u.date.glow[midx];
-                    uint32_t cm = s->u.date.mask[midx];
-                    if (gm || cm) {
-                        int32_t *lv = (k == 0u) ? &a : &b;
-                        if (gm) {
-                            *lv += (int32_t)((gm * 130u) >> 8);
-                            cb = (cb * (256 - (int32_t)gm / 2) + 72 * ((int32_t)gm / 2)) >> 8;
-                            cr = (cr * (256 - (int32_t)gm / 2) + 232 * ((int32_t)gm / 2)) >> 8;
-                        }
-                        if (cm) {
-                            *lv = (*lv * (256 - (int32_t)cm) + 245 * (int32_t)cm) >> 8;
-                            cb = (cb * (256 - (int32_t)cm) + 48 * (int32_t)cm) >> 8;
-                            cr = (cr * (256 - (int32_t)cm) + 224 * (int32_t)cm) >> 8;
-                        }
-                    }
-                }
-            }
-
+        }
+        if (dirty) {
             yp[x] = pfx_clamp_u8(a);
             yp[x + 1u] = pfx_clamp_u8(b);
             if (cp) {
@@ -1033,6 +1053,54 @@ static inline void pfx_process(PfxDsp *s, uint8_t *y, uint8_t *c,
                 cp[x + 1u] = pfx_clamp_u8(cr);
             }
         }
+    }
+}
+
+static inline void pfx_process(PfxDsp *s, uint8_t *y, uint8_t *c,
+                               uint32_t first, uint32_t rows, uint32_t stride)
+{
+    if (!s || !s->width || !y || first != s->next || first > s->height ||
+        !rows || rows > PFX_ROWS || rows > s->height - first ||
+        stride < s->width || stride > UINT32_MAX / PFX_ROWS) return;
+    if (!c && pfx_range_needs_chroma(s, first, rows)) return;
+    s->next += rows;
+
+    const uint32_t w = s->width;
+    const uint32_t shift = s->cell_shift;
+    const uint32_t gw = s->gw, gh = s->gh;
+
+    for (uint32_t j = 0u; j < rows; ++j) {
+        const uint32_t row = first + j;
+        uint8_t *yp = y + j * stride;
+
+        /* Stage 1: Optical Highlight Diffusion (Y-only, cell-level zero-bloom skip) */
+        if (s->mist) {
+            uint8_t diff_row[PFX_MAX_GW + 1u];
+            uint32_t y_pos = (row << 8) >> shift;
+            uint32_t ry = y_pos > 128u ? y_pos - 128u : 0u;
+            uint32_t gy0 = ry >> 8;
+            if (gy0 >= gh) gy0 = gh - 1u;
+            uint32_t gy1 = gy0 + 1u < gh ? gy0 + 1u : gh - 1u;
+            uint32_t wy = ry & 255u, iwy = 256u - wy;
+            const uint8_t *dr0 = s->core + gy0 * gw;
+            const uint8_t *dr1 = s->core + gy1 * gw;
+            uint32_t row_has_bloom = 0u;
+            for (uint32_t gx = 0u; gx < gw; ++gx) {
+                uint8_t v = (uint8_t)(((uint32_t)dr0[gx] * iwy + (uint32_t)dr1[gx] * wy + 128u) >> 8);
+                diff_row[gx] = v;
+                row_has_bloom |= v;
+            }
+            diff_row[gw] = diff_row[gw - 1u];
+            if (row_has_bloom) pfx_apply_mist_row(yp, w, diff_row, gw, shift);
+        }
+
+        /* Stage 2: Authentic Nikon Zf Twisted-Torus Film Grain (Y-only, 4px unrolled) */
+        if (s->grain_level)
+            pfx_apply_grain_row(yp, w, s->grain_tile, s->grain_ox, s->grain_oy, row);
+
+        /* Stage 3: Quartz 7-Segment LED Date Stamp (only ~3% of rows + narrow x bbox) */
+        if (s->stamp_on && row >= s->stamp_y0 && row < s->stamp_y1)
+            pfx_apply_stamp_row(s, yp, c ? (c + j * stride) : 0, row);
     }
 }
 #endif

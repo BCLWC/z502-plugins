@@ -1,11 +1,11 @@
 {
   "id": "photofx",
   "feature": "z502.photofx",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "service": "camera.photo.finish",
   "menu": "custom",
   "native_stack_bytes": 32768,
   "user_stack_bytes": 8192,
   "extra_services": ["card.files"],
-  "summary": "White/Black Mist, Dual-Scale HDF, Color/B&W film grain, random light leak, RTC quartz date stamp, vignette and orientation-aware borders for finished photos."
+  "summary": "Nikon Zf twisted-torus silver-halide film grain (3 sizes x 6 levels, Y-only), 16x16 high-resolution Black Mist / HDF highlight diffusion, and posture-aware RTC quartz date stamp for finished photos."
 }

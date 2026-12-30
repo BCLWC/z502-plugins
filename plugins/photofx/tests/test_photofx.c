@@ -1,5 +1,6 @@
-/* Exercise PhotoFX v0.2.0 instant-apply, auto-save, boot auto-restore, live status,
- * B&W grain C-plane skip, RTC time, Pass1/Pass2, retries, errors, and stop. */
+/* Exercise PhotoFX v0.3.0 cursor retention, debounced CFG auto-save, boot auto-restore,
+ * 32-row Y-only fast path for Zf film grain, 16-row Y+C path for Mist/Date, RTC time,
+ * Pass1/Pass2, retries, errors, and stop. */
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -48,11 +49,11 @@ static void close_binding(uint64_t h) {
     assert(q->arg[1] == h && !q->bytes);
 }
 
-static void show(uint32_t on) {
+static void show(uint32_t selected) {
     expect(MENU_H, MENU_OP(FX_Z63_MENU2_LIST_SET));
     GET(FxZ63Menu2ListChunk, l);
     assert(l.handle == ROW && l.count == CHOICES && l.total == CHOICES && !l.offset);
-    assert(l.selected == on);
+    assert(l.selected == selected);
     for (uint32_t i = 0; i < l.count; ++i)
         assert(l.labels[i][0] && !l.labels[i][FX_Z63_MENU2_LIST_LABEL_UTF16 - 1u]);
 }
@@ -64,6 +65,19 @@ static void event(uint32_t choice) {
     FxZ63Menu2Event e = {.handle = ROW, .event = 1u, .value = choice};
     memcpy(r->data, &e, sizeof e);
     r->bytes = sizeof e;
+}
+
+static void poll_empty(void) {
+    expect(MENU_H, MENU_OP(FX_Z63_MENU2_EVENT));
+    GET(FxZ63MenuHandle, h);
+    assert(h.handle == ROW && !h.reserved);
+    r->result = FX_EMPTY;
+}
+
+static void empty_take(void) {
+    expect(PHOTO_H, FX_PHOTO_TAKE);
+    assert(!q->bytes);
+    r->result = FX_EMPTY;
 }
 
 static void open_cfg(int saving) {
@@ -92,17 +106,24 @@ static void register_photo(uint32_t limit) {
     r->value[0] = limit;
 }
 
-static void save(uint32_t w0, uint32_t w1, uint32_t written, uint32_t close_result) {
+static void save(uint32_t w0, uint32_t written, uint32_t close_result) {
     open_cfg(1);
     expect(CARD_H, FX_FILE_WRITE);
     GET(Z502CfgWrite, w);
     uint32_t words[3];
     assert(w.req.handle == FILE_H && w.req.bytes == Z502_CFG_BYTES);
     assert(z502_cfg_decode(w.record, w.req.bytes, CFG_NAME, words));
-    assert(words[0] == w0 && words[1] == w1 && !words[2]);
+    assert(words[0] == w0 && words[1] == 0u && words[2] == PFX_CFG_V3_TAG);
     memcpy(record, w.record, sizeof w.record);
     r->value[0] = written;
     close_cfg(close_result);
+}
+
+static void drain_debounce(int armed) {
+    for (uint32_t i = 0u; i <= SAVE_DEBOUNCE_TICKS; ++i) {
+        if (armed) empty_take();
+        poll_empty();
+    }
 }
 
 static void boot_raw(uint32_t n, uint32_t result) {
@@ -141,93 +162,117 @@ static void boot_off(uint32_t n, uint32_t result) {
     boot_raw(n, result);
     show(OFF);
     assert(!s.photo && !s.card && !s.file && !any_enabled(s.active));
+    assert(s.active.grain_size == PFX_GRAIN_MEDIUM);
 }
 
-static void boot_armed(uint32_t w0, uint32_t w1) {
-    z502_cfg_encode(record, CFG_NAME, w0, w1, 0u);
+static void boot_armed(uint32_t w0, uint32_t expected_row) {
+    z502_cfg_encode(record, CFG_NAME, w0, 0u, PFX_CFG_V3_TAG);
     boot_raw(32, FX_OK);
-    /* Non-zero CFG auto-registers Slot 11 immediately on boot! */
     register_photo(LEASE_MS);
-    show(MIST);
-    assert(s.photo == PHOTO_H && packed0(s.active) == w0 && packed1(s.active) == w1);
+    show(expected_row);
+    assert(s.photo == PHOTO_H && packed0(s.active) == w0);
 }
 
-static void empty(void) {
-    expect(PHOTO_H, FX_PHOTO_TAKE);
-    assert(!q->bytes);
-    r->result = FX_EMPTY;
-}
-
-static void off_now(uint32_t w0, uint32_t w1) {
+static void off_now(void) {
     event(OFF);
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     assert(!q->bytes);
     close_binding(PHOTO_H);
-    save(w0, w1, 32, FX_OK);
+    save(packed0(default_settings()), 32, FX_OK);
     show(OFF);
     assert(!s.photo && !any_enabled(s.active));
 }
 
 static void test_config_and_ux(void) {
-    /* Invalid CFG stays OFF */
-    z502_cfg_encode(record, CFG_NAME, 0x03020203u, 0x00000404u, 0u);
+    /* Invalid CFG & legacy v0.2.0 CFG (w2 == 0) stay safely OFF with Medium grain default */
+    z502_cfg_encode(record, CFG_NAME, 0x01010103u, 0u, 0u); /* old v0.2.0 tag */
+    boot_off(32, FX_OK);
+    z502_cfg_encode(record, CFG_NAME, 0x01010103u, 0u, PFX_CFG_V3_TAG);
     boot_off(31, FX_OK);
     boot_off(33, FX_OK);
     boot_off(32, FX_STATE);
     record[29] ^= 1;
     boot_off(32, FX_OK);
-    z502_cfg_encode(record, "OTHER.CFG", 1u, 0u, 0u);
+    z502_cfg_encode(record, "OTHER.CFG", 1u, 0u, PFX_CFG_V3_TAG);
     boot_off(32, FX_OK);
-    z502_cfg_encode(record, CFG_NAME, 1u, 0u, 1u);
+    z502_cfg_encode(record, CFG_NAME, 1u, 1u, PFX_CFG_V3_TAG);
     boot_off(32, FX_OK);
-    const uint32_t bad0[] = {7u, 10u << 8, 3u << 16, 4u << 24};
+    const uint32_t bad0[] = {7u, 3u << 8, 5u << 16, 5u << 24};
     for (size_t i = 0u; i < sizeof bad0 / sizeof bad0[0]; ++i) {
-        z502_cfg_encode(record, CFG_NAME, bad0[i], 0u, 0u);
-        boot_off(32, FX_OK);
-    }
-    const uint32_t bad1[] = {5u, 5u << 8, 1u << 16};
-    for (size_t i = 0u; i < sizeof bad1 / sizeof bad1[0]; ++i) {
-        z502_cfg_encode(record, CFG_NAME, 0u, bad1[i], 0u);
+        z502_cfg_encode(record, CFG_NAME, bad0[i], 0u, PFX_CFG_V3_TAG);
         boot_off(32, FX_OK);
     }
 
-    /* Boot with no CFG -> click MIST -> auto-registers + auto-saves immediately */
+    /* Boot with no CFG -> rapid clicks on GRAIN_LEVEL stay on GRAIN_LEVEL with 0 SD writes until idle */
     boot_off(0, FX_OK);
-    event(MIST);
+    event(GRAIN_LEVEL); /* 0 -> 1: arms Slot 11 immediately, does NOT jump cursor */
     register_photo(LEASE_MS);
-    save(0x00000100u, 0u, 32, FX_OK);
-    show(MIST);
-    assert(s.active.mist == 1u && s.saved0 == 0x00000100u);
+    show(GRAIN_LEVEL);
+    assert(s.active.grain_level == 1u && s.save_pending);
 
-    /* Click LEAK while armed -> saves immediately */
-    empty(); event(LEAK); save(0x00000100u, 0x00000001u, 32, FX_OK); show(MIST);
-    assert(s.active.leak == 1u && s.saved1 == 1u);
+    empty_take(); event(GRAIN_LEVEL); show(GRAIN_LEVEL); /* 1 -> 2 */
+    empty_take(); event(GRAIN_LEVEL); show(GRAIN_LEVEL); /* 2 -> 3 */
+    empty_take(); event(GRAIN_SIZE);  show(GRAIN_SIZE);  /* Medium(1) -> Large(2), cursor stays on GRAIN_SIZE */
+    assert(s.active.grain_level == 3u && s.active.grain_size == PFX_GRAIN_LARGE);
+
+    /* After SAVE_DEBOUNCE_TICKS empty polls, ONE single atomic SD card write occurs! */
+    const uint32_t expected_w0 = 3u | (PFX_GRAIN_LARGE << 8);
+    drain_debounce(1);
+    save(expected_w0, 32, FX_OK);
+    show(GRAIN_SIZE);
+    assert(s.saved0 == expected_w0 && !s.save_pending);
 
     /* Save failure sets UNSAVED note without disarming */
-    empty(); event(LEAK); save(0x00000100u, 0x00000002u, 31, FX_OK); show(MIST);
-    assert(!s.saved0 && !s.saved1 && s.note == UNSAVED && s.photo == PHOTO_H);
+    empty_take(); event(MIST); show(MIST); /* 0 -> Black Soft */
+    drain_debounce(1);
+    save(expected_w0 | (PFX_MIST_BLACK_SOFT << 16), 31, FX_OK);
+    show(MIST);
+    assert(s.note == UNSAVED && s.photo == PHOTO_H);
 
-    /* Clicking OFF unregisters and saves zeros (clears stale on-card CFG after prior write failure) */
-    empty(); off_now(0u, 0u);
+    /* Clicking OFF unregisters and saves clean defaults immediately */
+    empty_take(); off_now();
 
-    /* Backwards-compatible v0.1.0 CFG auto-restores on boot */
-    boot_armed(0x02010203u, 0u);
-    assert(s.active.grain == 3u && s.active.mist == 2u && s.active.vignette == 1u &&
-           s.active.border == 2u && s.active.leak == 0u && s.active.date == 0u);
+    /* Boot auto-restores saved v0.3.0 CFG and puts cursor on active row */
+    boot_armed(3u | (PFX_GRAIN_SMALL << 8) | (PFX_MIST_HDF_SOFT << 16) | (PFX_DATE_YYMMDD << 24),
+               GRAIN_LEVEL);
+    assert(s.active.grain_level == 3u && s.active.grain_size == PFX_GRAIN_SMALL &&
+           s.active.mist == PFX_MIST_HDF_SOFT && s.active.date == PFX_DATE_YYMMDD);
+    empty_take(); off_now();
 
-    /* Cycling last remaining effect back to 0 automatically unregisters & saves */
-    boot_armed(0x00000000u, 0x00000400u); /* date = 4 */
-    empty();
+    /* Cycling last remaining effect back to 0 disarms immediately and debounces save */
+    boot_armed((PFX_GRAIN_MEDIUM << 8) | (PFX_DATE_DATETIME << 24), DATE);
+    empty_take();
     event(DATE); /* 4 -> 0 */
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     close_binding(PHOTO_H);
-    save(0u, 0u, 32, FX_OK);
-    show(OFF);
-    assert(!s.photo && !any_enabled(s.active));
+    show(DATE);
+    assert(!s.photo && !any_enabled(s.active) && s.save_pending);
+    drain_debounce(0);
+    save(packed0(default_settings()), 31, FX_OK); /* failed save while OFF shows 已关闭 未保存 */
+    expect(MENU_H, MENU_OP(FX_Z63_MENU2_LIST_SET));
+    {
+        GET(FxZ63Menu2ListChunk, l);
+        assert(l.selected == DATE && s.note == UNSAVED);
+        /* Verify status starts with "  状态  已关闭 未保存" (not "已开启") */
+        assert(l.labels[STATUS][6] == u'已' && l.labels[STATUS][7] == u'关' && l.labels[STATUS][8] == u'闭');
+    }
+
+    /* Turning on then cycling back to already-saved default clears save_pending (0 SD writes) */
+    boot_off(0, FX_OK);
+    event(DATE); register_photo(LEASE_MS); show(DATE);
+    assert(s.save_pending);
+    empty_take(); event(DATE); show(DATE); /* 2 */
+    empty_take(); event(DATE); show(DATE); /* 3 */
+    empty_take(); event(DATE); show(DATE); /* 4 */
+    empty_take(); event(DATE); /* 4 -> 0 (matches saved0!) */
+    expect(PHOTO_H, FX_PHOTO_UNREGISTER);
+    close_binding(PHOTO_H);
+    show(DATE);
+    assert(!s.photo && !s.save_pending);
 }
 
-static FxPhotoPicture photo(void) {
-    return (FxPhotoPicture){.sequence = 55u, .lease = 9u, .width = 64u, .height = 19u};
+static FxPhotoPicture photo_dim(uint32_t w, uint32_t h) {
+    return (FxPhotoPicture){.sequence = 55u, .lease = 9u, .width = w, .height = h};
 }
 
 static void offer(FxPhotoPicture p) {
@@ -246,23 +291,23 @@ static void answer_time(uint32_t result, FxPhotoTime t) {
     }
 }
 
-static void pass1_read(uint32_t first, uint32_t count, uint32_t every) {
+static void pass1_read(uint32_t first, uint32_t count, uint32_t every, uint32_t w) {
     expect(PHOTO_H, FX_PHOTO_READ);
     GET(FxPhotoRows, f);
     assert(f.lease == 9u && f.first == first && f.rows == count && f.every == every);
-    assert(f.stride == 64u && !f.reserved && f.y == (uintptr_t)s.y && f.c == 0u);
-    memset(s.y, 160, count * f.stride);
+    assert(f.stride == w && !f.reserved && f.y == (uintptr_t)strip_y() && f.c == 0u);
+    memset(strip_y(), 200, count * f.stride);
 }
 
-static void rows_c(uint32_t op, uint32_t first, uint32_t count, int want_c) {
+static void rows_c(uint32_t op, uint32_t first, uint32_t count, uint32_t w, int want_c) {
     expect(PHOTO_H, op);
     GET(FxPhotoRows, f);
     assert(f.lease == 9u && f.first == first && f.rows == count && f.every == 1u);
-    assert(f.stride == 64u && !f.reserved && f.y == (uintptr_t)s.y);
-    assert(f.c == (want_c ? (uintptr_t)s.c : 0u));
+    assert(f.stride == w && !f.reserved && f.y == (uintptr_t)strip_y());
+    assert(f.c == (want_c ? (uintptr_t)strip_c() : 0u));
     if (op == FX_PHOTO_READ) {
-        memset(s.y, 150, count * f.stride);
-        if (want_c) memset(s.c, 73, count * f.stride);
+        memset(strip_y(), 150, count * f.stride);
+        if (want_c) memset(strip_c(), 73, count * f.stride);
     }
 }
 
@@ -273,73 +318,76 @@ static void done(uint32_t changed) {
 }
 
 static void test_picture_and_status(void) {
-    /* All 6 effects */
-    boot_armed(0x02020903u, 0x00000404u);
-    offer(photo());
-    answer_time(FX_OK, (FxPhotoTime){.year = 2026, .month = 12, .day = 29, .hour = 22, .minute = 35, .valid = 1});
-    pass1_read(0, 5, 4);
-    rows_c(FX_PHOTO_READ, 0, 8, 1); r->result = FX_BUSY;
-    rows_c(FX_PHOTO_READ, 0, 8, 1);
-    rows_c(FX_PHOTO_WRITE, 0, 8, 1);
-    assert(s.y[0] == 248u && s.c[0] == 128u);
-    rows_c(FX_PHOTO_READ, 8, 8, 1);
-    rows_c(FX_PHOTO_WRITE, 8, 8, 1);
-    rows_c(FX_PHOTO_READ, 16, 3, 1);
-    rows_c(FX_PHOTO_WRITE, 16, 3, 1);
+    /* Mist + Grain (no date) -> 100% Y-only at 32-row strips! */
+    uint32_t w0_mg = PFX_GRAIN_L3 | (PFX_GRAIN_MEDIUM << 8) | (PFX_MIST_HDF_STRONG << 16);
+    boot_armed(w0_mg, GRAIN_LEVEL);
+    offer(photo_dim(64u, 35u));
+    /* width=64 -> cell=4, pass1_first=2, pass1_step=4 -> rows {2,6,10,14,18,22,26,30,34} = 9 samples in 1 READ! */
+    pass1_read(2, 9, 4, 64u);
+    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0); r->result = FX_BUSY;
+    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0);
+    rows_c(FX_PHOTO_WRITE, 0, 32, 64u, 0);
+    rows_c(FX_PHOTO_READ, 32, 3, 64u, 0);
+    rows_c(FX_PHOTO_WRITE, 32, 3, 64u, 0);
     done(1);
-    show(MIST); /* status row refreshes to show 完成 1 */
+    show(GRAIN_LEVEL);
     assert(s.done_count == 1u && s.last_refused == 0u);
 
     /* Burst report updates skip_count and status row immediately */
     offer((FxPhotoPicture){.refused = FX_PHOTO_BURST});
-    show(MIST);
+    show(GRAIN_LEVEL);
     assert(s.skip_count == 1u && s.last_refused == FX_PHOTO_BURST);
-    empty(); off_now(0u, 0u);
+    empty_take(); off_now();
 
-    /* B&W grain only skips C plane reads/writes completely (f.c == 0) */
-    boot_armed(PFX_GRAIN_BW_MD, 0u);
-    offer(photo());
-    rows_c(FX_PHOTO_READ, 0, 8, 0);
-    rows_c(FX_PHOTO_WRITE, 0, 8, 0);
-    rows_c(FX_PHOTO_READ, 8, 8, 0);
-    rows_c(FX_PHOTO_WRITE, 8, 8, 0);
-    rows_c(FX_PHOTO_READ, 16, 3, 0);
-    rows_c(FX_PHOTO_WRITE, 16, 3, 0);
-    done(1); show(MIST);
-    empty(); off_now(0u, 0u);
+    /* Date stamp on 192x128: non-stamp rows run 32-row Y-only; ONLY stamp rows read/write C-plane! */
+    boot_armed((PFX_GRAIN_MEDIUM << 8) | (PFX_DATE_YYMMDD << 24), DATE);
+    offer(photo_dim(192u, 128u));
+    answer_time(FX_OK, (FxPhotoTime){.year = 2026, .month = 12, .day = 29, .hour = 22, .minute = 35, .valid = 1});
+    rows_c(FX_PHOTO_READ, 0, 32, 192u, 0); /* consumes TIME_QUERY -> begin_photo() */
+    assert(s.dsp.stamp_on && s.dsp.stamp_y0 > 64u && s.dsp.stamp_y1 < 128u);
+    rows_c(FX_PHOTO_WRITE, 0, 32, 192u, 0);
+    uint32_t seen_y_only = 1u, seen_yc = 0u;
+    for (uint32_t f = 32u; f < 128u; ) {
+        int need_c = 0;
+        uint32_t cnt = pfx_strip_rows(&s.dsp, f, &need_c);
+        rows_c(FX_PHOTO_READ, f, cnt, 192u, need_c);
+        rows_c(FX_PHOTO_WRITE, f, cnt, 192u, need_c);
+        if (need_c) ++seen_yc; else ++seen_y_only;
+        f += cnt;
+    }
+    assert(seen_y_only >= 3u && seen_yc >= 1u);
+    done(1);
+    show(DATE);
+    empty_take(); off_now();
 
-    /* Older Port returning FX_ARGUMENT for FX_PHOTO_TIME skips date gracefully (no date => no chroma needed!) */
-    boot_armed(0x00000000u, 0x00000100u);
-    offer(photo());
+    /* Older Port returning FX_ARGUMENT for FX_PHOTO_TIME skips date gracefully:
+     * zero READ/WRITE calls, DONE(changed=0), done_count unchanged! */
+    boot_armed((PFX_GRAIN_MEDIUM << 8) | (PFX_DATE_YYMMDD << 24), DATE);
+    offer(photo_dim(64u, 35u));
     answer_time(FX_ARGUMENT, (FxPhotoTime){0});
-    rows_c(FX_PHOTO_READ, 0, 8, 0);
-    rows_c(FX_PHOTO_WRITE, 0, 8, 0);
-    rows_c(FX_PHOTO_READ, 8, 8, 0);
-    rows_c(FX_PHOTO_WRITE, 8, 8, 0);
-    rows_c(FX_PHOTO_READ, 16, 3, 0);
-    rows_c(FX_PHOTO_WRITE, 16, 3, 0);
-    done(1); show(MIST);
-    empty(); off_now(0u, 0u);
+    done(0);
+    assert(s.done_count == 0u);
+    off_now();
 }
 
 static void test_error_paths(void) {
-    boot_armed(1u, 0u);
-    offer(photo());
-    rows_c(FX_PHOTO_READ, 0, 8, 1); r->result = FX_STALE;
+    boot_armed(PFX_GRAIN_L2 | (PFX_GRAIN_MEDIUM << 8), GRAIN_LEVEL);
+    offer(photo_dim(64u, 35u));
+    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0); r->result = FX_STALE;
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     close_binding(PHOTO_H);
-    show(MIST);
+    show(GRAIN_LEVEL);
     assert(s.note == INTERRUPTED && !s.photo);
 
     /* Pressing STATUS retries binding when interrupted with active preset */
     event(STATUS);
     register_photo(LEASE_MS);
-    show(MIST);
+    show(STATUS);
     assert(s.photo == PHOTO_H && s.note == NONE);
 
     /* Stop event cleans up cleanly */
-    offer(photo());
-    rows_c(FX_PHOTO_READ, 0, 8, 1);
+    offer(photo_dim(64u, 35u));
+    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0);
     api.event = FX_EVENT_STOP;
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     close_binding(PHOTO_H);
@@ -351,6 +399,6 @@ int main(void) {
     test_config_and_ux();
     test_picture_and_status();
     test_error_paths();
-    printf("PhotoFX v0.2.0 host: instant-apply, auto-restore, status, C-skip, RTC, Pass1/2, stop OK; state %zu B\n", sizeof s);
+    printf("PhotoFX v0.3.0 host: cursor retention, debounced save, 32-row Y-only Mist/Grain, stamp-only C, RTC OK; state %zu B\n", sizeof s);
     return 0;
 }

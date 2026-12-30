@@ -7,8 +7,8 @@ import sys
 # Verified subset against the 1,374 Z50II C1.03 font[2] glyphs.
 # Pass z502_font2_zh_chars.txt as argv[1] to verify this subset against the full table.
 VERIFIED = frozenset(
-    " ()*./124:BDFGHKLMOPRVWXYacdefghiklmnoprstvy"
-    "不中保光全关内动即可启存完寸尺已并开式强彩得态成拍按效断日暖暗期未柔格框混焦照片特状理生用白立纹自色角试负跳轻边过连部重闭黑"
+    " ()*./1234569:DFHKMOPXYacdefghiklmnoprstvy×"
+    "不中保全关内印动即可启大存完寸尺小已并开式强度待态成拍按效断日时明期未柔格水焦照片特状理生用立纹级自试跳轻过连部重闭黑"
 )
 
 
