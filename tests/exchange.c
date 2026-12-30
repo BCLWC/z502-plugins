@@ -8,6 +8,7 @@
 #include "port_power_status.h"
 #include "port_module_memory.h"
 #include "port_shutter_count.h"
+#include "port_iso_double.h"
 
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
@@ -233,6 +234,19 @@ static const char *service(uint32_t on) {
             assert(s.preset == LANG_PRESET_UNLOCK_ONLY && !s.reserved);
         } else assert(Q.arg[2] == LANG_RESTORE && Q.bytes == 0);
         LanguageStatus st = {on ? LANG_PRESET_UNLOCK_ONLY : LANG_PRESET_OFF, on, LANG_READY, 4, 1, 0};
+        response(FX_OK, 0, &st, sizeof(st));
+        return "On";
+    }
+    if (!strcmp(plugin.service, PORT_ISO_DOUBLE_SERVICE)) {
+        if (on) {
+            PortIsoDoubleSet s;
+            assert(Q.arg[2] == PORT_ISO_DOUBLE_SET && Q.bytes == sizeof(s));
+            memcpy(&s, Q.data, sizeof(s));
+            assert(s.enabled == 1u && !s.reserved);
+        } else assert(Q.arg[2] == PORT_ISO_DOUBLE_RESTORE && Q.bytes == 0);
+        PortIsoDoubleStatus st = {
+            PORT_ISO_DOUBLE_VERSION, sizeof(st), PORT_ISO_DOUBLE_READY, on, 0u, 0u, 0u, 0u
+        };
         response(FX_OK, 0, &st, sizeof(st));
         return "On";
     }

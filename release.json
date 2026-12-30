@@ -126,6 +126,20 @@
       ]
     },
     {
+      "name": "iso_double",
+      "id": "isoauto",
+      "feature": "z502.iso_double",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.exposure.iso_double",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/iso_double"
+    },
+    {
       "name": "language",
       "id": "language",
       "feature": "z502.language",
