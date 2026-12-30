@@ -604,19 +604,38 @@ static void check_table(const LutRaw *base, const LutRaw *style, int shadow) {
 static ColorLutGrade grade_for(uint32_t recipe) {
     static LutRaw cube[2];
     static GradeFit f;
+    static struct Known { LutRecipe r; uint32_t sum[2], size[2]; ColorLutGrade grade; } known[64];     /* the same again: once is enough */
+    static uint32_t knows;
     LutParser p;
     LutBake b;
     const Recipe *q = &s.recipes.item[recipe - 1];
-    LutRecipe r = {.base_strength = (uint32_t)q->strength[0], .style_strength = (uint32_t)q->strength[1], .shadow = q->shadow, .keep = 25 * s.weaker};
+    LutRecipe r;
+    memset(&r, 0, sizeof(r));                   /* compared as bytes below */
+    r.base_strength = (uint32_t)q->strength[0];
+    r.style_strength = (uint32_t)q->strength[1];
+    r.shadow = q->shadow;
+    r.keep = 25 * s.weaker;
+    struct Known now;
+    memset(&now, 0, sizeof(now));
+    now.r = r;
+    uint32_t at[2] = {0, 0};
     for (int k = 0; k < 2; ++k) if (q->file[k][0]) {
-        uint32_t i = 0;
-        while (strcmp(card[i].name + 5, q->file[k])) ++i;
+        while (strcmp(card[at[k]].name + 5, q->file[k])) ++at[k];
+        now.size[k] = card[at[k]].size;
+        now.sum[k] = 2166136261u;
+        for (uint32_t i = 0; i < now.size[k]; ++i) now.sum[k] = (now.sum[k] ^ (uint8_t)card[at[k]].data[i]) * 16777619u;
+    }
+    for (uint32_t i = 0; i < knows; ++i) if (!memcmp(&known[i], &now, offsetof(struct Known, grade))) return known[i].grade;
+    for (int k = 0; k < 2; ++k) if (q->file[k][0]) {
+        const uint32_t i = at[k];
         assert(lut_parse_begin(&p, &cube[k]) == LUT_OK && lut_parse_feed(&p, card[i].data, card[i].size) == LUT_OK && lut_parse_end(&p) == LUT_OK);
         *(k ? &r.style : &r.base) = &cube[k];
     }
     assert(lut_bake_begin(&b, &r) == LUT_OK);
     grade_fit_begin(&f, &b);
     while (!grade_fit_step(&f)) {}
+    now.grade = f.best;
+    if (knows < sizeof(known) / sizeof(*known)) known[knows++] = now;
     return f.best;
 }
 static void check_grade(uint32_t recipe) {
@@ -1986,7 +2005,15 @@ static void ready_before(void) {
     assert(!files_bound && !menu_bound);
 }
 
+#ifndef SETTINGS_ONLY
+#define SETTINGS_ONLY 0
+#endif
 int main(void) {
+    if (SETTINGS_ONLY) {                        /* test_module_settings.c: a program has 15 s, which is little for all of it */
+        settings();
+        printf("%u requests\n", steps);
+        return 0;
+    }
     static LutRaw one, two;
     static const char list[] = "[One]\nbase=ONE.CUBE\n[Both]\nbase=ONE.CUBE\nstyle=TWO.CUBE\nstyle_strength=50\n"
                                "[Tones]\nshadow=-3\n[Gone]\nbase=GONE.CUBE\n[Broken]\nstyle=BAD.CUBE\n[Swapped]\nbase=TWO.CUBE\nstyle=ONE.CUBE\nstyle_strength=50\n";
@@ -2527,7 +2554,6 @@ int main(void) {
     logs();
     third_row();
     button();
-    settings();
     printf("%u requests\n", steps);
     return 0;
 }
