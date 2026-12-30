@@ -1954,12 +1954,13 @@ static void ready_before(void) {
         s.made = 0;
         pick(1);
         while (imenu.total != 6) assert(!step());
-        uint32_t last = 0;
+        uint32_t last = 0, forgot = 0;
         for (uint32_t i = 0; i < 300; ++i) {
             dice = dice * 1103515245u + 12345u;
             const uint32_t to = (dice >> 16) % 5u;
             if (to == 4u) continue;             /* its cube is missing */
-            if ((dice >> 24) % 8u == 0) forget();
+            /* not while something is computed from them: the module itself begins again when it empties one */
+            if ((dice >> 24) % 8u == 0 && s.phase != BEGIN && s.phase != CHUNK && s.phase != FIT) { forget(); ++forgot; }
             imenu.next = (FxImenuRowReply){.flags = FX_IMENU_ROW_CHOSEN, .item = (uint16_t)to};
             last = to;
             for (uint32_t n = (dice >> 8) % 900u; n; --n) assert(!step());
@@ -1970,6 +1971,7 @@ static void ready_before(void) {
                 assert(api.time_ms < end && !step());
             }
         }
+        assert(forgot > 5);
     }
     imenu_focus = 0;
     idle_ms = 5;
