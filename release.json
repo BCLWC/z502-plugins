@@ -199,7 +199,7 @@
       "name": "precapture",
       "id": "precap",
       "feature": "z502.precapture",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "menu": "precapture",
       "required_services": [
         "z63.menu",

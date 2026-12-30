@@ -47,3 +47,18 @@ jobs:
         env:
           FENESTRA_SDK: ${{ runner.temp }}/fenestra-sdk
         run: python3 -B tests/run.py -v
+
+      - name: Install LLVM toolchain for WLM builds
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld llvm
+
+      - name: Build all plugins (.WLM)
+        run: python3 -B tools/build.py --sdk "$RUNNER_TEMP/fenestra-sdk"
+
+      - name: Upload built plugin WLMs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: z502-plugins-wlm
+          path: build/*/*.wlm

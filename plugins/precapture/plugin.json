@@ -1,1 +1,1 @@
-{"id":"precap","feature":"z502.precapture","version":"0.2.0","service":"camera.photo.raw_precapture","menu":"precapture","extra_services":["card.files"]}
+{"id":"precap","feature":"z502.precapture","version":"0.3.0","service":"camera.photo.raw_precapture","menu":"precapture","extra_services":["card.files"]}

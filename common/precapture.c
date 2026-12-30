@@ -1,23 +1,36 @@
-/* Session switch, readback monitor, and PRECAP.CFG persistence for camera.photo.raw_precapture v1. */
+/* List UI, readback monitor, burst duration selector, and PRECAP.CFG persistence
+ * for camera.photo.raw_precapture v1. */
 #include "plugin.h"
 #include "port_raw_precapture.h"
+
+enum {
+    PC_ITEM_TOGGLE = 0u,
+    PC_ITEM_BURST_STOCK,
+    PC_ITEM_BURST_2X,
+    PC_ITEM_BURST_MAX,
+    PC_ITEMS
+};
+
+_Static_assert(PC_ITEMS <= FX_Z63_MENU2_LIST_CHUNK, "precapture list fits one chunk");
 
 enum Action {
     ACT_NONE, ACT_OPEN_MENU, ACT_REGISTER,
     ACT_CFG_BIND, ACT_CFG_RD_OPEN, ACT_CFG_RD_READ, ACT_CFG_RD_CLOSE,
     ACT_CFG_WR_OPEN, ACT_CFG_WRITE, ACT_CFG_WR_CLOSE,
-    ACT_POLL, ACT_OPEN_SERVICE, ACT_CLOSE_SERVICE, ACT_STATUS, ACT_SET, ACT_UPDATE
+    ACT_POLL, ACT_OPEN_SERVICE, ACT_CLOSE_SERVICE, ACT_STATUS, ACT_SET, ACT_SET_BURST, ACT_UPDATE
 };
 
 enum Phase {
     PH_OPEN_MENU, PH_REGISTER,
     PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE,
-    PH_POLL, PH_OPEN_SERVICE, PH_CLOSE_SERVICE, PH_STATUS, PH_SET, PH_UPDATE
+    PH_POLL, PH_OPEN_SERVICE, PH_CLOSE_SERVICE, PH_STATUS, PH_SET, PH_SET_BURST, PH_UPDATE
 };
 
-enum Command { CMD_NONE, CMD_ON, CMD_OFF };
-enum Failure { FAIL_NONE, FAIL_ON_NOT_ACTIVE, FAIL_OFF_STILL_ON, FAIL_STATUS };
+enum Command { CMD_NONE, CMD_ON, CMD_OFF, CMD_BURST };
+enum Failure { FAIL_NONE, FAIL_ON_NOT_ACTIVE, FAIL_OFF_STILL_ON, FAIL_BURST_NOT_ACTIVE, FAIL_STATUS };
+
+typedef uint16_t ListLabel[FX_Z63_MENU2_LIST_LABEL_UTF16];
 
 static struct {
     FxSdkClient client;
@@ -27,9 +40,11 @@ static struct {
     enum Failure failure;
     uint64_t menu, service, cfg, cfg_file;
     uint32_t owner, generation, row, retries, stopping;
-    uint32_t known, actual, reason, mode, inflight;
+    uint32_t known, actual, burst_mode, reason, mode, inflight;
     uint32_t marks, keeps, restores, fills, rejects;
-    uint32_t refresh_due, cfg_dirty, cfg_tries, cfg_failed, boot_want_on;
+    uint32_t want_burst, selected_row, from_boot;
+    uint32_t refresh_due, cfg_dirty, cfg_tries, cfg_failed;
+    uint32_t boot_want_on, boot_want_burst, boot_check_burst;
 } state;
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t command,
@@ -53,7 +68,8 @@ static FxResult cfg_call(const FxServiceModule *api, uint32_t command,
 static int status_valid(const FxServiceReply *reply, RawPrecaptureStatus *status) {
     if (reply->bytes != sizeof(*status)) return 0;
     copy_bytes(status, reply->data, sizeof(*status));
-    if (status->enabled > 1u || status->reason > RAW_PRECAPTURE_FAILED) return 0;
+    if (status->enabled > 1u || status->reason > RAW_PRECAPTURE_FAILED ||
+        status->burst_mode >= RAW_PRECAPTURE_BURST_COUNT) return 0;
     for (uint32_t i = 0u; i < sizeof(status->reserved) / sizeof(status->reserved[0]); ++i)
         if (status->reserved[i]) return 0;
     return 1;
@@ -65,17 +81,28 @@ static int time_reached(uint32_t now, uint32_t due) {
 
 static void begin_command(enum Command command) {
     state.command = command;
+    state.from_boot = 0u;
     state.failure = FAIL_NONE;
     state.retries = 0u;
-    if (state.service) state.phase = PH_SET;
-    else if (command == CMD_ON) state.phase = PH_OPEN_SERVICE;
+    if (state.service) state.phase = (command == CMD_BURST) ? PH_SET_BURST : PH_SET;
+    else if (command == CMD_ON || command == CMD_BURST) state.phase = PH_OPEN_SERVICE;
     else state.phase = PH_UPDATE;
+}
+
+static void clear_boot_wants(void) {
+    state.boot_want_on = 0u;
+    state.boot_want_burst = 0u;
+    state.boot_check_burst = 0u;
+    state.from_boot = 0u;
 }
 
 static void remember_status(const RawPrecaptureStatus *status) {
     const enum Command cmd = state.command;
+    const uint32_t was_boot = state.from_boot;
+    const uint32_t check_burst = state.boot_check_burst;
     state.known = 1u;
     state.actual = status->enabled;
+    state.burst_mode = status->burst_mode;
     state.reason = status->reason;
     state.mode = status->mode;
     state.inflight = status->inflight;
@@ -87,12 +114,17 @@ static void remember_status(const RawPrecaptureStatus *status) {
     if (state.failure == FAIL_STATUS) state.failure = FAIL_NONE;
     if (cmd == CMD_ON) {
         if (!state.actual) state.failure = FAIL_ON_NOT_ACTIVE;
-        else if (state.cfg && !state.boot_want_on) { state.cfg_dirty = 1u; state.cfg_tries = 0u; }
+        else if (was_boot && check_burst && state.burst_mode != state.want_burst)
+            state.failure = FAIL_BURST_NOT_ACTIVE;
+        else if (state.cfg && !was_boot) { state.cfg_dirty = 1u; state.cfg_tries = 0u; }
     } else if (cmd == CMD_OFF) {
         if (state.actual) state.failure = FAIL_OFF_STILL_ON;
         else if (state.cfg) { state.cfg_dirty = 1u; state.cfg_tries = 0u; }
+    } else if (cmd == CMD_BURST) {
+        if (state.burst_mode != state.want_burst) state.failure = FAIL_BURST_NOT_ACTIVE;
+        else if (state.cfg && !was_boot) { state.cfg_dirty = 1u; state.cfg_tries = 0u; }
     }
-    state.boot_want_on = 0u;
+    clear_boot_wants();
     state.command = CMD_NONE;
     state.phase = PH_UPDATE;
 }
@@ -116,13 +148,22 @@ static void consume_cfg(enum Action action, const FxServiceReply *reply) {
     } else if (action == ACT_CFG_RD_READ) {
         uint32_t vals[3] = {0};
         if (reply->result == FX_OK && plugin.cfg &&
-            z502_cfg_decode(reply->data, reply->bytes, plugin.cfg, vals) && vals[0] <= 1u) {
+            z502_cfg_decode(reply->data, reply->bytes, plugin.cfg, vals) &&
+            vals[0] <= 1u && vals[1] < RAW_PRECAPTURE_BURST_COUNT) {
             state.boot_want_on = vals[0];
+            state.boot_want_burst = vals[1];
         }
         state.phase = PH_CFG_RD_CLOSE;
     } else if (action == ACT_CFG_RD_CLOSE) {
         state.cfg_file = 0u;
-        if (state.boot_want_on) state.command = CMD_ON;
+        if (state.boot_want_on) {
+            state.command = CMD_ON;
+            state.from_boot = 1u;
+        } else if (state.boot_want_burst) {
+            state.command = CMD_BURST;
+            state.want_burst = state.boot_want_burst;
+            state.from_boot = 1u;
+        }
         state.phase = PH_OPEN_SERVICE;
     } else if (action == ACT_CFG_WR_OPEN) {
         if (reply->result == FX_OK && reply->value[0]) {
@@ -170,10 +211,16 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         FxZ63Menu2Event event;
         if (reply->bytes != sizeof(event)) return 0;
         copy_bytes(&event, reply->data, sizeof(event));
-        if (event.handle != state.row || event.reserved || event.event != 1u || event.value > 1u)
+        if (event.handle != state.row || event.reserved || event.event != 1u || event.value >= PC_ITEMS)
             return 0;
-        state.boot_want_on = 0u;
-        begin_command(event.value ? CMD_ON : CMD_OFF);
+        clear_boot_wants();
+        state.selected_row = event.value;
+        if (event.value == PC_ITEM_TOGGLE) {
+            begin_command(state.actual ? CMD_OFF : CMD_ON);
+        } else {
+            state.want_burst = event.value - PC_ITEM_BURST_STOCK;
+            begin_command(CMD_BURST);
+        }
         return 1;
     }
 
@@ -181,13 +228,15 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         if (reply->result == FX_OK) {
             if (!reply->value[0]) return 0;
             state.service = reply->value[0];
-            state.phase = (state.command == CMD_NONE) ? PH_STATUS : PH_SET;
+            if (state.command == CMD_NONE) state.phase = PH_STATUS;
+            else if (state.command == CMD_BURST) state.phase = PH_SET_BURST;
+            else state.phase = PH_SET;
             return 1;
         }
         state.service = 0u;
         state.known = 0u;
         state.command = CMD_NONE;
-        state.boot_want_on = 0u;
+        clear_boot_wants();
         state.failure = FAIL_NONE;
         state.refresh_due = (uint32_t)now + plugin.refresh_ms;
         state.phase = PH_UPDATE;
@@ -209,7 +258,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         }
         state.known = 0u;
         state.command = CMD_NONE;
-        state.boot_want_on = 0u;
+        clear_boot_wants();
         state.failure = FAIL_STATUS;
         state.refresh_due = (uint32_t)now + plugin.refresh_ms;
         /* A dead handle must be closed: until then Core answers every open with the same one. */
@@ -218,15 +267,22 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         return 1;
     }
 
-    if (action == ACT_SET) {
+    if (action == ACT_SET || action == ACT_SET_BURST) {
         if (reply->result == FX_OK) {
-            state.phase = PH_STATUS;
+            if (action == ACT_SET && state.from_boot && state.boot_want_burst) {
+                state.want_burst = state.boot_want_burst;
+                state.boot_want_burst = 0u;
+                state.boot_check_burst = 1u;
+                state.phase = PH_SET_BURST;
+            } else {
+                state.phase = PH_STATUS;
+            }
             return 1;
         }
         if (reply->result == FX_STALE || reply->result == FX_CLOSE) {
             state.known = 0u;
             state.command = CMD_NONE;
-            state.boot_want_on = 0u;
+            clear_boot_wants();
             state.failure = FAIL_STATUS;
             state.refresh_due = (uint32_t)now + plugin.refresh_ms;
             state.phase = PH_CLOSE_SERVICE;
@@ -257,77 +313,88 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     return 1;
 }
 
-static size_t append_str(char *buf, size_t pos, size_t cap, const char *s) {
-    while (*s && pos + 1u < cap) buf[pos++] = *s++;
-    buf[pos] = '\0';
+static size_t append_u16(ListLabel dst, size_t pos, const uint16_t *s) {
+    while (*s && pos + 1u < FX_Z63_MENU2_LIST_LABEL_UTF16) dst[pos++] = *s++;
+    dst[pos] = 0u;
     return pos;
 }
 
-static size_t append_u32(char *buf, size_t pos, size_t cap, uint32_t v) {
+static size_t append_ascii(ListLabel dst, size_t pos, const char *s) {
+    while (*s && pos + 1u < FX_Z63_MENU2_LIST_LABEL_UTF16) dst[pos++] = (uint8_t)*s++;
+    dst[pos] = 0u;
+    return pos;
+}
+
+static size_t append_u32(ListLabel dst, size_t pos, uint32_t v) {
     char tmp[12];
     size_t n = 0u;
     do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < sizeof(tmp));
-    while (n && pos + 1u < cap) buf[pos++] = tmp[--n];
-    buf[pos] = '\0';
+    while (n && pos + 1u < FX_Z63_MENU2_LIST_LABEL_UTF16) dst[pos++] = (uint8_t)tmp[--n];
+    dst[pos] = 0u;
     return pos;
 }
 
-static void format_diag(Label dst, const char *prefix) {
-    char buf[FX_Z63_MENU2_OPTION_UTF16];
-    size_t pos = 0u;
-    if (state.fills) {
-        pos = append_str(buf, pos, sizeof(buf), prefix);
-        pos = append_str(buf, pos, sizeof(buf), " f=");
-        pos = append_u32(buf, pos, sizeof(buf), state.fills);
-        (void)append_str(buf, pos, sizeof(buf), ")");
-    } else {
-        pos = append_str(buf, pos, sizeof(buf), "On (m");
-        pos = append_u32(buf, pos, sizeof(buf), state.marks);
-        pos = append_str(buf, pos, sizeof(buf), " k");
-        pos = append_u32(buf, pos, sizeof(buf), state.keeps);
-        pos = append_str(buf, pos, sizeof(buf), " r");
-        pos = append_u32(buf, pos, sizeof(buf), state.rejects);
-        (void)append_str(buf, pos, sizeof(buf), ")");
-    }
-    text(dst, buf);
-}
-
-static void labels(Label off, Label on, uint32_t *selected) {
+static void format_toggle(ListLabel dst) {
     const int ready = state.reason == RAW_PRECAPTURE_READY;
+    size_t pos = 0u;
+    dst[0] = 0u;
     if (!state.service) {
-        text(off, "Off (unbound)");
-        text(on, "On (no service)");
-        *selected = 0u;
+        (void)append_u16(dst, 0u, u"  RAW预拍: 未连接");
         return;
     }
     if (!state.known) {
-        text(off, "Off (status ?)");
-        text(on, "On (status ?)");
-        *selected = state.actual;
+        (void)append_u16(dst, 0u, u"  RAW预拍: ?");
         return;
     }
-    *selected = state.actual;
-    text(off, !state.actual && state.inflight ? "Off (draining)" : "Off");
     if (!state.actual) {
-        if (state.failure == FAIL_ON_NOT_ACTIVE) text(on, "On (not active)");
-        else if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) text(on, "On (route busy)");
-        else if (!ready) text(on, "On (fault)");
-        else text(on, "On");
+        if (state.inflight) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (排空中)");
+        else if (state.failure == FAIL_ON_NOT_ACTIVE) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (未生效)");
+        else if (state.failure == FAIL_BURST_NOT_ACTIVE) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (时长未生效)");
+        else if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (占用)");
+        else if (!ready) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (故障)");
+        else (void)append_u16(dst, 0u, u"  RAW预拍: 关");
         return;
     }
-    if (state.failure == FAIL_OFF_STILL_ON) text(on, "On (still on)");
-    else if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) text(on, "On (route busy)");
-    else if (!ready) text(on, "On (fault)");
-    else if (state.mode != RAW_PRECAPTURE_MODE_C15 && state.mode != RAW_PRECAPTURE_MODE_C30) {
-        if (state.fills || state.rejects) format_diag(on, "On (w");
-        else text(on, "On (wait mode)");
-    } else if (state.inflight) {
-        text(on, "On (in flight)");
-    } else if (state.fills || state.rejects) {
-        format_diag(on, "On (RAW");
-    } else {
-        text(on, "On (RAW)");
+    if (state.failure == FAIL_OFF_STILL_ON) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (未关)"); return; }
+    if (state.failure == FAIL_BURST_NOT_ACTIVE) { (void)append_u16(dst, 0u, u"* RAW预拍: 时长未生效"); return; }
+    if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (占用)"); return; }
+    if (!ready) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (故障)"); return; }
+    if (state.mode != RAW_PRECAPTURE_MODE_C15 && state.mode != RAW_PRECAPTURE_MODE_C30) {
+        if (state.fills || state.rejects) {
+            pos = append_ascii(dst, pos, "* RAW w f=");
+            pos = append_u32(dst, pos, state.fills);
+            if (state.rejects) {
+                pos = append_ascii(dst, pos, " r=");
+                (void)append_u32(dst, pos, state.rejects);
+            }
+        } else {
+            (void)append_u16(dst, 0u, u"* RAW预拍: 开 (等C15/30)");
+        }
+        return;
     }
+    if (state.inflight) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (拍摄中)"); return; }
+    if (state.fills) {
+        pos = append_ascii(dst, pos, "* RAW f=");
+        pos = append_u32(dst, pos, state.fills);
+        if (state.rejects) {
+            pos = append_ascii(dst, pos, " r=");
+            (void)append_u32(dst, pos, state.rejects);
+        }
+    } else if (state.rejects) {
+        pos = append_ascii(dst, pos, "* RAW m");
+        pos = append_u32(dst, pos, state.marks);
+        pos = append_ascii(dst, pos, " k");
+        pos = append_u32(dst, pos, state.keeps);
+        pos = append_ascii(dst, pos, " r");
+        (void)append_u32(dst, pos, state.rejects);
+    } else {
+        (void)append_u16(dst, 0u, u"* RAW预拍: 开 (RAW)");
+    }
+}
+
+static void format_burst(ListLabel dst, uint32_t idx, const uint16_t *text_body) {
+    size_t pos = append_ascii(dst, 0u, state.known && state.burst_mode == idx ? "* " : "  ");
+    (void)append_u16(dst, pos, text_body);
 }
 
 static FxResult submit_cfg(const FxServiceModule *api) {
@@ -356,7 +423,7 @@ static FxResult submit_cfg(const FxServiceModule *api) {
         z502_cfg_zero(&w, sizeof(w));
         w.req.handle = state.cfg_file;
         w.req.bytes = Z502_CFG_BYTES;
-        z502_cfg_encode(w.record, plugin.cfg, state.actual, 0u, 0u);
+        z502_cfg_encode(w.record, plugin.cfg, state.actual, state.burst_mode, 0u);
         state.awaiting = ACT_CFG_WRITE;
         return cfg_call(api, FX_FILE_WRITE, &w, sizeof(w));
     }
@@ -379,17 +446,13 @@ static FxResult submit(const FxServiceModule *api) {
         row.version = FX_Z63_MENU2_VERSION;
         row.place = plugin.place;
         row.order = plugin.order;
-        row.control = FX_Z63_MENU2_CONTROL_CHOICE;
+        row.control = FX_Z63_MENU2_CONTROL_LIST;
         row.visible = row.enabled = 1u;
-        row.option_count = 2u;
-        row.value = 0u;
         copy_bytes(row.id, plugin.id, sizeof(row.id));
         copy_bytes(row.title_zh, plugin.title_zh[0] ? plugin.title_zh : plugin.title, sizeof(row.title_zh));
         copy_bytes(row.title_en, plugin.title, sizeof(row.title_en));
         copy_bytes(row.help_zh, plugin.help_zh[0] ? plugin.help_zh : plugin.help, sizeof(row.help_zh));
         copy_bytes(row.help_en, plugin.help, sizeof(row.help_en));
-        text(row.options[0], "Off");
-        text(row.options[1], "On");
         state.awaiting = ACT_REGISTER;
         return menu_call(api, FX_Z63_MENU2_REGISTER, &row, sizeof(row));
     }
@@ -412,15 +475,22 @@ static FxResult submit(const FxServiceModule *api) {
         state.awaiting = ACT_SET;
         return service_call(api, RAW_PRECAPTURE_SET, &set, sizeof(set));
     }
+    case PH_SET_BURST: {
+        RawPrecaptureBurst set = {state.want_burst, 0u};
+        state.awaiting = ACT_SET_BURST;
+        return service_call(api, RAW_PRECAPTURE_SET_BURST, &set, sizeof(set));
+    }
     case PH_UPDATE: {
-        FxZ63Menu2Update update = {0};
-        uint32_t selected = 0u;
-        labels(update.options[0], update.options[1], &selected);
-        update.handle = state.row;
-        update.visible = update.enabled = 1u;
-        update.value = selected;
+        FxZ63Menu2ListChunk chunk = {0};
+        chunk.handle = state.row;
+        chunk.total = chunk.count = PC_ITEMS;
+        chunk.selected = state.selected_row < PC_ITEMS ? state.selected_row : 0u;
+        format_toggle(chunk.labels[PC_ITEM_TOGGLE]);
+        format_burst(chunk.labels[PC_ITEM_BURST_STOCK], RAW_PRECAPTURE_BURST_STOCK, u"时长: 默认(0.3/0.5/1s)");
+        format_burst(chunk.labels[PC_ITEM_BURST_2X],    RAW_PRECAPTURE_BURST_2X,    u"时长: 2倍(2s/1.5s)");
+        format_burst(chunk.labels[PC_ITEM_BURST_MAX],   RAW_PRECAPTURE_BURST_MAX,   u"时长: 最大(3s/2s)");
         state.awaiting = ACT_UPDATE;
-        return menu_call(api, FX_Z63_MENU2_UPDATE, &update, sizeof(update));
+        return menu_call(api, FX_Z63_MENU2_LIST_SET, &chunk, sizeof(chunk));
     }
     default:
         return FX_STATE;

@@ -256,7 +256,7 @@ PRECAPTURE_CASES = (
     "cycle", "readback_wins", "set_refused", "off_failed", "busy", "busy_recover",
     "no_service", "open_busy", "unavailable", "bad_status_shapes", "stale_status", "stale_set", "master_switch", "modes",
     "stop_bound", "stop_during_set", "bad_api", "stale_generation", "invalid_event", "bad_choice",
-    "cfg_persist", "cfg_restore",
+    "cfg_persist", "cfg_restore", "burst_off_failed", "cfg_restore_burst_failed",
 )
 
 
