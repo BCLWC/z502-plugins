@@ -22,6 +22,7 @@ FAT83_ID = re.compile(r"^[a-z0-9_]{1,8}$")
 REQUIRED = {"build_module.py", "include/fenestra_sdk.h", "include/port_menu.h",
             "include/port_grid.h", "include/port_gyro.h", "include/port_orientation.h", "include/port_language.h",
             "include/port_highlight_metering.h", "include/port_module_memory.h", "include/port_power_status.h",
+            "include/port_shutter_count.h",
             "include/port_wav_shutter.h", "include/port_rec_beep.h",
             "include/port_scene_view.h", "include/fenestra_scene_sdk.h",
             "include/port_color_lut.h", "include/port_raw_precapture.h",

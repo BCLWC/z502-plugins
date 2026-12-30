@@ -1,0 +1,8 @@
+{
+  "id": "shutrcnt",
+  "feature": "z502.shutter_count",
+  "version": "0.1.0",
+  "service": "camera.system.shutter_count",
+  "extra_services": ["card.files"],
+  "summary": "Read total and mechanical shutter release counts in the System menu (auto-refreshed)."
+}

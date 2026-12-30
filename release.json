@@ -225,6 +225,20 @@
       "source_dir": "plugins/shutter"
     },
     {
+      "name": "shutter_count",
+      "id": "shutrcnt",
+      "feature": "z502.shutter_count",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.system.shutter_count",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/shutter_count"
+    },
+    {
       "name": "ui_theme",
       "id": "uitheme",
       "feature": "z502.ui_theme",

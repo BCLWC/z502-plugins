@@ -7,6 +7,7 @@
 #include "port_language.h"
 #include "port_power_status.h"
 #include "port_module_memory.h"
+#include "port_shutter_count.h"
 
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
@@ -241,6 +242,16 @@ static const char *service(uint32_t on) {
         PortPowerInfo st = {1, sizeof(st), PORT_POWER_BATTERY, 64, 0, 0, 0, 0};
         response(FX_OK, 0, &st, sizeof(st));
         return "64%";
+    }
+    if (!strcmp(plugin.service, PORT_SHUTTER_COUNT_SERVICE)) {
+        assert(Q.arg[2] == PORT_SHUTTER_COUNT_READ);
+        PortShutterCountInfo st = {
+            PORT_SHUTTER_COUNT_VERSION, sizeof(st),
+            PORT_SHUTTER_COUNT_FLAG_TOTAL | PORT_SHUTTER_COUNT_FLAG_MECHANICAL | PORT_SHUTTER_COUNT_FLAG_ELECTRONIC,
+            0u, 12345u, 8900u, 3445u, 0u
+        };
+        response(FX_OK, 0, &st, sizeof(st));
+        return "12345/8900";
     }
     assert(!strcmp(plugin.service, PORT_MEMORY_SERVICE) && Q.arg[2] == PORT_MEMORY_QUERY);
     PortMemoryInfo st = {1, sizeof(st), 4096u * 1024u, 2048u * 1024u, 0, 0, 0, 0};
@@ -544,6 +555,14 @@ int main(int argc, char **argv) {
                 PortPowerInfo p = {1, sizeof(p), PORT_POWER_EXTERNAL, PORT_POWER_NO_PERCENT, 0, 0, 0, 0};
                 response(FX_OK, 0, &p, sizeof(p));
                 label = "External";
+            } else if (!strcmp(plugin.service, PORT_SHUTTER_COUNT_SERVICE)) {
+                PortShutterCountInfo sc = {
+                    PORT_SHUTTER_COUNT_VERSION, sizeof(sc),
+                    PORT_SHUTTER_COUNT_FLAG_TOTAL | PORT_SHUTTER_COUNT_FLAG_MECHANICAL | PORT_SHUTTER_COUNT_FLAG_ELECTRONIC,
+                    0u, 12346u, 8900u, 3446u, 0u
+                };
+                response(FX_OK, 0, &sc, sizeof(sc));
+                label = "12346/8900";
             } else {
                 PortMemoryInfo m = {1, sizeof(m), 0, 0, 0, 0, 0, 0};
                 response(FX_OK, 0, &m, sizeof(m));
