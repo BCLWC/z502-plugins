@@ -149,7 +149,9 @@ static void matrix_and_curves(const ColorLutGrade *g, const V3 in, V3 ycc) {
 
 /* c: after the curves, d: what the sectors make of its colour differences, and add to its brightness */
 static void photo_of(const V3 c, const V3 d, V3 out) {
-    const float y = c[0] + MIX_LIGHT[0] * c[1] + MIX_LIGHT[1] * c[2] + SECTOR_LIGHT * d[2];
+    const float above = c[0] * (1.0f / 255.0f) - LIGHT_LESS_FROM;
+    const float share = above > 0.0f ? SECTOR_LIGHT * unit(1.0f - LIGHT_LESS * above) : SECTOR_LIGHT;
+    const float y = c[0] + MIX_LIGHT[0] * c[1] + MIX_LIGHT[1] * c[2] + share * d[2];
     const float cb = MIX[0] * d[0] + MIX[1] * d[1], cr = MIX[2] * d[0] + MIX[3] * d[1];
     out[0] = unit((y + 1.402f * cr) * (1.0f / 255.0f));
     out[1] = unit((y - 0.344136f * cb - 0.714136f * cr) * (1.0f / 255.0f));
@@ -401,6 +403,17 @@ static void add_color(GradeFit *f, uint32_t i, const LutBake *b, const V3 in, fl
     oklab(c, f->color[i].lab);
 }
 
+/* Bright skies. Their blue is more than a photo can hold: the hardware still has it, the recipe is for what is in the
+ * photo, where it is 1. Seen in photos of a screen at two exposures: up to 0.2 more, the camera holds back the rest. */
+static const float sky[8][3] = {{0.54f, 0.77f, 1.03f}, {0.42f, 0.71f, 1.07f}, {0.65f, 0.83f, 1.02f}, {0.32f, 0.63f, 1.10f},
+                                {0.36f, 0.80f, 1.06f}, {0.48f, 0.64f, 1.10f}, {0.75f, 0.88f, 1.01f}, {0.68f, 0.75f, 1.05f}};
+static void sky_color(const LutBake *b, uint32_t i, V3 in, float lab[3]) {
+    V3 c;
+    target(b, sky[i][0], sky[i][1], 1.0f, c);
+    source(sky[i][0], sky[i][1], sky[i][2], in);
+    oklab(c, lab);
+}
+
 void grade_fit_begin(GradeFit *f, const LutBake *b) {
     f->from = b;
     f->prepared = f->at = f->moved = f->part = f->way = 0u;
@@ -424,7 +437,11 @@ static void prepare_part(GradeFit *f) {
             for (uint32_t k = 0; k < 3u; ++k) g->curve[k][i] = (uint16_t)limited(nearest(o[k] * 4095.0f), 0, 4095);
         }
         all_of_curve(g);
-        for (uint32_t i = 0; i < 8u; ++i) add_test(f, 128u + i, b, skin[i], 4.0f);
+        for (uint32_t i = 0; i < 8u; ++i) {
+            add_test(f, 128u + i, b, skin[i], 4.0f);
+            sky_color(b, i, f->test[136u + i].in, f->test[136u + i].lab);
+            f->test[136u + i].w = 1.0f;
+        }
     } else if (at < FIRST) {
         for (uint32_t i = (at - 1u) * PREPARE_TESTS; i < at * PREPARE_TESTS; ++i) {
             V3 c;
@@ -440,7 +457,11 @@ static void prepare_part(GradeFit *f) {
             f->prepared = PREPARED;
         } else {
             first_matrix(b, g);
-            for (uint32_t i = 0; i < 8u; ++i) add_color(f, 216u + i, b, skin[i], 3.5f);
+            for (uint32_t i = 0; i < 8u; ++i) {
+                add_color(f, 216u + i, b, skin[i], 3.5f);
+                sky_color(b, i, f->color[224u + i].in, f->color[224u + i].lab);
+                f->color[224u + i].w = 2.0f;
+            }
         }
         f->best = *g;
         f->loss = 1e30f;

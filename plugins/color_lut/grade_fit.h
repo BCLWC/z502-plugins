@@ -7,7 +7,7 @@
 #include "cube.h"
 #include "port_color_lut.h"
 
-enum { FIT_GREYS = 65, FIT_COLORS = 224, FIT_TESTS = 136 };
+enum { FIT_GREYS = 65, FIT_COLORS = 232, FIT_TESTS = 144 };
 typedef struct {
     ColorLutGrade best, trial, start;   /* start: the matrix before it is improved, and the curves of grey */
     float loss;

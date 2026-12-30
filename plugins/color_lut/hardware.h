@@ -18,6 +18,9 @@
 #define WEIGHT_G 0.8657f
 #define WEIGHT_B -0.0124f
 #define SECTOR_LIGHT 1.0957f
+/* Less of it in bright colours: found with 336 more colours, most of them bright blue, in four LUTs, 2026-12-30 */
+#define LIGHT_LESS_FROM 0.6f
+#define LIGHT_LESS 1.58f
 static const float MIX[4] = {1.0f, -0.0554f, -0.0747f, 1.0250f}, UNMIX[4] = {1.0041f, 0.0543f, 0.0731f, 0.9795f};
 static const float MIX_LIGHT[2] = {0.0594f, 0.2604f};       /* colour differences -> brightness of the photo */
 /* Brightness after the curves -> brightness of the photo. It goes on below black and above white. */
