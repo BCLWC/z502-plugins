@@ -1,7 +1,7 @@
 {
   "id": "colorlut",
   "feature": "z502.color_lut",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "service": "camera.color.lut",
   "menu": "custom",
   "maintainers": ["@JackyHii"],

@@ -13,9 +13,10 @@ typedef struct {
     float loss;
     const LutBake *from;
     uint32_t prepared, seed, at, moved, part, way;  /* what comes next */
-    float sum, diag[32], edge[32], rhs[3][32];      /* of the trial, as far as it is */
+    float sum;                                      /* of the trial, as far as it is */
+    float own[32][6], both[32][6], pull[32][3], border[32][3];     /* for its hue sectors */
     float grey[FIT_GREYS][3];
-    struct { float in[3], w, y, u, v; } color[FIT_COLORS];
+    struct { float in[3], w, lab[3]; } color[FIT_COLORS];
     struct { float in[3], w, lab[3]; } test[FIT_TESTS];
 } GradeFit;
 

@@ -4,6 +4,7 @@
 int main(void) { puts("skipped: SDK with port_color_lut.h required"); return 0; }
 #else
 #include <assert.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #define same same_in_cube
@@ -45,6 +46,37 @@ static double fit(LutRecipe q) {
         sum += root((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]));
     }
     return sum / 7.29;
+}
+/* the same for colours as they are in photos, not strong, and for skin: of the result of the last fit() */
+static double natural(void) {
+    double sum = 0;
+    for (int i = 0; i < 248; ++i) {
+        V3 in, want, got, x, a, c;
+        if (i < 240) color_at(0.15f + 0.14f * (float)(i / 48), (float)(i % 48) * (2.0f / 3.0f), 0.35f, in);
+        else for (int k = 0; k < 3; ++k) in[k] = skin[i - 240][k];
+        for (int k = 0; k < 3; ++k) assert(in[k] >= 0.0f && in[k] <= 1.0f);
+        target(&bake, in[0], in[1], in[2], want);
+        source(in[0], in[1], in[2], x);
+        forward(&fit_.best, x, got);
+        oklab(want, a);
+        oklab(got, c);
+        sum += root((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]));
+    }
+    return sum / 2.48;
+}
+/* a film as they are: each hue turned and darkened by its own, strong colours held back */
+static double film(void) {
+    raw.grid = 33;
+    for (int i = 0; i < 33 * 33 * 33; ++i) {
+        const double c[3] = {i % 33 / 32.0, i / 33 % 33 / 32.0, i / 1089 / 32.0}, y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        const double u = 0.564 * (c[2] - y), v = 0.713 * (c[0] - y), h = atan2(v, u), m = sqrt(u * u + v * v);
+        const double turn = h + 0.25 * sin(2 * h + 0.6) + 0.12 * cos(3 * h), n = 1.35 * m / (1 + 0.9 * m) * (1 + 0.2 * cos(2 * h - 1));
+        const double z = y - 0.35 * m * (1 + sin(h + 0.5)), a = n * cos(turn), b = n * sin(turn);
+        const double o[3] = {z + 1.402 * b, z - 0.344136 * a - 0.714136 * b, z + 1.772 * a};
+        for (int k = 0; k < 3; ++k) raw.node[i][k] = (uint16_t)(fmin(1, fmax(0, o[k])) * 65535 + 0.5);
+    }
+    printf("film: %.2f\n", fit((LutRecipe){.base = &raw}));
+    return natural();
 }
 static void cube_of(int kind) {
     uint32_t seed = 7;
@@ -177,13 +209,16 @@ static void as_measured(void) {
 
 int main(void) {
     as_measured();
-    static const double limit[9] = {0.1, 1.3, 2, 1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
+    static const double limit[9] = {0.1, 1.3, 2, 1e9, 1e9, 1e9, 0.3, 1e9, 1e9};
     for (int kind = 0; kind < 9; ++kind) {
         cube_of(kind);
         const double d = fit((LutRecipe){.base = &raw});
-        printf("cube %d: %.2f\n", kind, d);
+        printf("cube %d: %.2f, colours as in photos %.2f\n", kind, d, natural());
         assert(d < limit[kind] && !(fit_.best.flags & COLOR_LUT_GRADE_MONO) == (kind < 2 || kind > 4));
     }
+    const double as_film = film();
+    printf("film: colours as in photos %.2f\n", as_film);
+    assert(as_film < 0.8);                      /* 1.53 before 0.10.0 */
     /* the other parts of a recipe, alone and all at their ends */
     cube_of(1);
     assert(fit((LutRecipe){.wb_ab = 5, .shadow = 2}) < 1.2);
