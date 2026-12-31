@@ -25,7 +25,7 @@ PERSIST_CASES = ("persist", "restore", "no_cfg", "corrupt", "short_cfg", "foreig
                  "write_close")
 # Plugins without a refresh interval send Off to the service instead of only closing it.
 OFF_CASES = ("off_stale", "off_interrupted", "off_refused")
-OFF_PLUGINS = ("grid", "highlight", "iso_double", "language", "orientation")
+OFF_PLUGINS = ("face_dpad", "grid", "highlight", "iso_double", "language", "orientation", "spaf")
 
 
 def _clean_host_env():

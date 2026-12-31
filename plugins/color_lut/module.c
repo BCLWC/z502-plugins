@@ -961,8 +961,9 @@ static void error(uint32_t result) {
     enum Note note = FAILED;
     /* The main switch of Fenestra takes the table away. After it is on again the service has to be opened anew. */
     const int gone = result == FX_STALE || result == FX_INTERRUPTED;
-    if (gone && s.phase >= BEGIN && s.phase <= QUERY) {
+    if (gone && s.phase >= FIT && s.phase <= QUERY) {
         s.active = 0;
+        if (s.job == MAKING) { s.job = IDLE; s.phase = SERVICE_DONE; return; }
         if (s.job == RECIPE && !s.reopened) { s.reopened = 1u; s.phase = SERVICE_DONE; return; }
         note = SWITCHED_OFF;
     }

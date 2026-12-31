@@ -86,7 +86,7 @@ static void begin_command(enum Command command) {
     state.retries = 0u;
     if (state.service) state.phase = (command == CMD_BURST) ? PH_SET_BURST : PH_SET;
     else if (command == CMD_ON || command == CMD_BURST) state.phase = PH_OPEN_SERVICE;
-    else state.phase = PH_UPDATE;
+    else { state.command = CMD_NONE; state.phase = PH_UPDATE; }
 }
 
 static void clear_boot_wants(void) {
@@ -216,7 +216,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         clear_boot_wants();
         state.selected_row = event.value;
         if (event.value == PC_ITEM_TOGGLE) {
-            begin_command(state.actual ? CMD_OFF : CMD_ON);
+            begin_command((state.known && state.actual) ? CMD_OFF : CMD_ON);
         } else {
             state.want_burst = event.value - PC_ITEM_BURST_STOCK;
             begin_command(CMD_BURST);
@@ -235,6 +235,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         }
         state.service = 0u;
         state.known = 0u;
+        state.actual = 0u;
         state.command = CMD_NONE;
         clear_boot_wants();
         state.failure = FAIL_NONE;
@@ -245,6 +246,8 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
 
     if (action == ACT_CLOSE_SERVICE) {
         state.service = 0u;
+        state.known = 0u;
+        state.actual = 0u;
         state.phase = PH_UPDATE;
         return 1;
     }
@@ -257,6 +260,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
             return 1;
         }
         state.known = 0u;
+        state.actual = 0u;
         state.command = CMD_NONE;
         clear_boot_wants();
         state.failure = FAIL_STATUS;
@@ -281,6 +285,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         }
         if (reply->result == FX_STALE || reply->result == FX_CLOSE) {
             state.known = 0u;
+            state.actual = 0u;
             state.command = CMD_NONE;
             clear_boot_wants();
             state.failure = FAIL_STATUS;
@@ -351,14 +356,14 @@ static void format_toggle(ListLabel dst) {
         else if (state.failure == FAIL_ON_NOT_ACTIVE) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (未生效)");
         else if (state.failure == FAIL_BURST_NOT_ACTIVE) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (时长未生效)");
         else if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (占用)");
-        else if (!ready) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (故障)");
+        else if (!ready) (void)append_u16(dst, 0u, u"  RAW预拍: 关 (失败)");
         else (void)append_u16(dst, 0u, u"  RAW预拍: 关");
         return;
     }
     if (state.failure == FAIL_OFF_STILL_ON) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (未关)"); return; }
     if (state.failure == FAIL_BURST_NOT_ACTIVE) { (void)append_u16(dst, 0u, u"* RAW预拍: 时长未生效"); return; }
     if (!ready && state.reason == RAW_PRECAPTURE_TAKEN) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (占用)"); return; }
-    if (!ready) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (故障)"); return; }
+    if (!ready) { (void)append_u16(dst, 0u, u"* RAW预拍: 开 (失败)"); return; }
     if (state.mode != RAW_PRECAPTURE_MODE_C15 && state.mode != RAW_PRECAPTURE_MODE_C30) {
         if (state.fills || state.rejects) {
             pos = append_ascii(dst, pos, "* RAW w f=");

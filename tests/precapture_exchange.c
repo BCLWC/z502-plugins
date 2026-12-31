@@ -352,7 +352,7 @@ static void unavailable(void) {
     finish_list_update(0u, u"  RAW预拍: 关 (占用)", 0u, 1);
     s.reason = RAW_PRECAPTURE_FAILED;
     refresh_status(&s);
-    finish_list_update(0u, u"  RAW预拍: 关 (故障)", 0u, 1);
+    finish_list_update(0u, u"  RAW预拍: 关 (失败)", 0u, 1);
 }
 
 static void invalid_status_shape(uint32_t shape) {

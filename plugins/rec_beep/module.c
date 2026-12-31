@@ -750,7 +750,7 @@ static int consume_cfg_or_wav(const FxServiceReply *reply) {
 }
 
 static int consume(const FxServiceReply *reply) {
-    if (reply->result == FX_BUSY && st.retries++ < 3u) return 1;
+    if (reply->result == FX_BUSY && st.retries++ < 20u) return 1;
     st.retries = 0u;
     if (consume_cfg_or_wav(reply)) return 1;
     if (st.phase == PH_POLL && reply->result == FX_EMPTY) {
@@ -761,6 +761,10 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     }
     if (reply->result != FX_OK) {
+        if (st.phase == PH_SRV_PREVIEW && reply->result == FX_BUSY) {
+            st.phase = PH_UPDATE;
+            return 1;
+        }
         if (st.phase == PH_SRV_OPEN || st.phase == PH_SRV_CONFIG ||
             st.phase == PH_SRV_PREVIEW || st.phase == PH_SRV_CLEAR) {
             rollback();

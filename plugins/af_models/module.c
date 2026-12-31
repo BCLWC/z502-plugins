@@ -102,8 +102,8 @@ static uint32_t append_dec_u16(uint16_t *dst, uint32_t cap, uint32_t pos, uint32
 static const uint16_t *afm_err_zh(uint32_t err) {
     switch (err) {
     case AF_MODELS_ERR_ALLOC: return u"内存不足";
-    case AF_MODELS_ERR_NOT_READY: return u"IPU未就绪";
-    case AF_MODELS_ERR_LOCK: return u"IPU忙超时";
+    case AF_MODELS_ERR_NOT_READY: return u"IPU未准备";
+    case AF_MODELS_ERR_LOCK: return u"IPU超时";
     case AF_MODELS_ERR_OPEN: return u"打不开文件";
     case AF_MODELS_ERR_READ: return u"读卡失败";
     case AF_MODELS_ERR_HEADER: return u"文件头无效";
@@ -112,11 +112,11 @@ static const uint16_t *afm_err_zh(uint32_t err) {
     case AF_MODELS_ERR_SLOT_MISMATCH: return u"槽位不匹配";
     case AF_MODELS_ERR_CMD_HEAD: return u"架构不兼容";
     case AF_MODELS_ERR_POOL:
-    case AF_MODELS_ERR_ROM: return u"IPU池异常";
+    case AF_MODELS_ERR_ROM: return u"IPU池错误";
     case AF_MODELS_ERR_VERIFY: return u"回读校验错";
     case AF_MODELS_ERR_CHANGED:
     case AF_MODELS_ERR_RELOAD: return u"机身已重载";
-    case AF_MODELS_ERR_BUSY: return u"相机忙碌";
+    case AF_MODELS_ERR_BUSY: return u"相机正使用";
     default: return u"上次失败";
     }
 }
@@ -167,7 +167,7 @@ static FxResult submit_update_list(const FxServiceModule *api, uint32_t slot) {
     } else if (sstate == AF_MODELS_NOT_READY) {
         const uint32_t e = st.status.error[slot];
         uint32_t p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, 0u, u"* 内置 (");
-        p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, e ? afm_err_zh(e) : u"IPU未就绪");
+        p = append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, e ? afm_err_zh(e) : u"IPU未准备");
         (void)append_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u")");
     } else
         put_u16(chunk.labels[0], FX_Z63_MENU2_LIST_LABEL_UTF16,

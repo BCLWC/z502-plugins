@@ -53,6 +53,20 @@
       ]
     },
     {
+      "name": "face_dpad",
+      "id": "facedpad",
+      "feature": "z502.face_dpad",
+      "version": "0.1.0",
+      "menu": "toggle",
+      "required_services": [
+        "z63.menu",
+        "camera.af.face_dpad",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/face_dpad"
+    },
+    {
       "name": "grid",
       "id": "grid",
       "feature": "z502.grid",
@@ -251,6 +265,20 @@
       ],
       "default_state": "disabled",
       "source_dir": "plugins/shutter_count"
+    },
+    {
+      "name": "spaf",
+      "id": "spaf",
+      "feature": "z502.spaf",
+      "version": "0.1.0",
+      "menu": "list",
+      "required_services": [
+        "z63.menu",
+        "camera.af.spaf",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/spaf"
     },
     {
       "name": "ui_theme",

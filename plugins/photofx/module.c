@@ -566,7 +566,7 @@ static int consume(const FxServiceReply *r) {
         s.phase = CARD_RELEASE;
         break;
     case CARD_RELEASE:
-        if (!ok) return 0;
+        if (!ok && r->result != FX_STALE) return 0;
         s.card = 0u;
         if (s.saving) { s.saving = 0u; s.phase = LIST; }
         else if (any_enabled(s.active) && !s.photo) s.phase = PHOTO_BIND;
@@ -648,11 +648,11 @@ static int consume(const FxServiceReply *r) {
         break;
     }
     case UNREGISTER:
-        if (!ok && r->result != FX_STALE && r->result != FX_STATE) return 0;
+        if (!ok && r->result != FX_STALE && r->result != FX_STATE && r->result != FX_INTERRUPTED) return 0;
         s.phase = RELEASE;
         break;
     case RELEASE:
-        if (!ok) return 0;
+        if (!ok && r->result != FX_STALE) return 0;
         s.photo = 0u;
         s.picture.lease = 0u;
         if (!any_enabled(s.active) && s.save_pending && !s.save_ticks) schedule_save(1u);

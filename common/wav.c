@@ -73,7 +73,7 @@ enum Phase {
 };
 
 enum FailKind { FAIL_NONE = 0u, FAIL_SERVICE = 1u, FAIL_READ = 2u, FAIL_FORMAT = 3u };
-enum VolumeJob { VOL_NONE, VOL_PUBLISH, VOL_UI };
+enum VolumeJob { VOL_NONE, VOL_PUBLISH, VOL_UI, VOL_SILENT };
 enum WavState { WS_RIFF, WS_CHUNK, WS_FMT, WS_SKIP, WS_DATA, WS_DONE, WS_FAIL };
 enum WavFormat { WF_NONE = 0u, WF_PCM = 1u, WF_FLOAT = 3u };
 
@@ -1265,7 +1265,15 @@ static int consume(const FxServiceReply *reply) {
         state.service = reply->value[0];
         if (state.open_for_silent) {
             state.open_for_silent = 0u;
-            state.phase = PH_SILENT_SET;
+            if (state.volume != FX_Z502_WAV_VOLUME_DEFAULT &&
+                state.volume >= FX_Z502_WAV_VOLUME_MIN &&
+                state.volume <= FX_Z502_WAV_VOLUME_MAX) {
+                state.volume_job = VOL_SILENT;
+                state.volume_candidate = state.volume;
+                state.phase = PH_VOL_SET;
+            } else {
+                state.phase = PH_SILENT_SET;
+            }
         } else if (state.open_for_stream) {
             state.open_for_stream = 0u;
             state.phase = PH_SRV_STREAM_BEGIN;
@@ -1365,12 +1373,23 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     case PH_VOL_SET:
         if (!volume_reply_valid(reply, state.volume_candidate)) {
-            load_failed(FAIL_SERVICE);
+            if (state.volume_job == VOL_UI) {
+                state.volume_failed = 1u;
+                begin_list_update();
+            } else if (state.volume_job == VOL_SILENT) {
+                state.phase = PH_SILENT_SET;
+            } else {
+                load_failed(FAIL_SERVICE);
+            }
             return 1;
         }
         state.phase = PH_VOL_GET;
         return 1;
     case PH_VOL_GET:
+        if (state.volume_job == VOL_SILENT) {
+            state.phase = PH_SILENT_SET;
+            return 1;
+        }
         if (volume_reply_valid(reply, state.volume_candidate)) {
             if (state.volume_job == VOL_UI) {
                 state.volume = state.volume_candidate;

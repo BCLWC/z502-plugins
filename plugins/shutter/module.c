@@ -4,7 +4,7 @@
 const Plugin plugin = {
     "z502_shutter", FX_Z63_WAV_SHUTTER_BINDING, u"Shutter sound",
     u"Auto-scans SND/*.WAV; volume cycles 1-5.",
-    WAVS_VERSION, FX_Z63_MENU_PLACE_CAT_PHOTO, 0u, 20, "SHUTTR.CFG",
+    WAVS_VERSION, FX_Z63_MENU_PLACE_CAT_PHOTO, 0u, 25, "SHUTTR.CFG",
     u"自定义快门声", u"自动扫描 FENESTRA/SND 下所有 WAV，末项调音量，关闭恢复默认"
 };
 

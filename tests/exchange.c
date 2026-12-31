@@ -9,6 +9,8 @@
 #include "port_module_memory.h"
 #include "port_shutter_count.h"
 #include "port_iso_double.h"
+#include "port_face_dpad.h"
+#include "port_spaf.h"
 
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
@@ -157,15 +159,26 @@ static int highlight(void) {
     return !strcmp(plugin.service, HIGHLIGHT_NAME);
 }
 
+static int spaf(void) {
+    return !strcmp(plugin.service, FX_SPAF_SVC);
+}
+
+static int is_list_plugin(void) {
+    return orientation() || highlight() || spaf();
+}
+
 static const char *const turns[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
 static const char *const trims[] = {"Off", "-1/3 EV", "-1 EV", "-2 EV", "+1/3 EV", "+1 EV", "+2 EV"};
+static const char *const spaf_labels[] = {"Off", "3x3 + Dual", "1x1 + Dual", "3x3 Single", "1x1 Single"};
 static unsigned count(void) {
-    return highlight() ? sizeof(trims) / sizeof(*trims) : sizeof(turns) / sizeof(*turns);
+    if (highlight()) return sizeof(trims) / sizeof(*trims);
+    if (spaf()) return sizeof(spaf_labels) / sizeof(*spaf_labels);
+    return sizeof(turns) / sizeof(*turns);
 }
 
 static void update(uint32_t value, const char *label) {
-    if (orientation() || highlight()) {
-        const char *const *names = highlight() ? trims : turns;
+    if (is_list_plugin()) {
+        const char *const *names = highlight() ? trims : (spaf() ? spaf_labels : turns);
         expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(LIST_SET));
         FxZ63Menu2ListChunk chunk;
         assert(Q.bytes == sizeof(chunk));
@@ -250,6 +263,42 @@ static const char *service(uint32_t on) {
         response(FX_OK, 0, &st, sizeof(st));
         return "On";
     }
+    if (!strcmp(plugin.service, PORT_FACE_DPAD_SERVICE)) {
+        if (on) {
+            PortFaceDpadSet s;
+            assert(Q.arg[2] == PORT_FACE_DPAD_SET && Q.bytes == sizeof(s));
+            memcpy(&s, Q.data, sizeof(s));
+            assert(s.enabled == 1u && !s.reserved);
+        } else assert(Q.arg[2] == PORT_FACE_DPAD_RESTORE && Q.bytes == 0);
+        PortFaceDpadStatus st = {
+            PORT_FACE_DPAD_VERSION, sizeof(st), PORT_FACE_DPAD_READY, on, 0u, 0u, -1, 0u
+        };
+        response(FX_OK, 0, &st, sizeof(st));
+        return "On";
+    }
+    if (spaf()) {
+        static const FxSpafConfig want[] = {
+            {0u, FX_SPAF_HYST_3X3, 1u, 0u},
+            {1u, FX_SPAF_HYST_3X3, 1u, 0u},
+            {1u, FX_SPAF_HYST_1X1, 1u, 0u},
+            {1u, FX_SPAF_HYST_3X3, 0u, 0u},
+            {1u, FX_SPAF_HYST_1X1, 0u, 0u},
+        };
+        assert(on < count());
+        FxSpafStatus st = {want[on], on ? 1u : 0u, 0u, 0u, 0u, 0u, 0u};
+        if (on == 0u) {
+            assert(Q.arg[2] == FX_SPAF_RESTORE && Q.bytes == 0);
+        } else {
+            FxSpafConfig s;
+            assert(Q.arg[2] == FX_SPAF_SET && Q.bytes == sizeof(s));
+            memcpy(&s, Q.data, sizeof(s));
+            assert(!s.reserved && s.enabled == want[on].enabled &&
+                   s.hysteresis_mode == want[on].hysteresis_mode &&
+                   s.dual_box == want[on].dual_box);
+        }
+        response(FX_OK, 0, &st, sizeof(st));
+        return spaf_labels[on];
+    }
     assert(on && Q.bytes == 0);
     if (!strcmp(plugin.service, PORT_POWER_SERVICE)) {
         assert(Q.arg[2] == PORT_POWER_READ);
@@ -284,9 +333,13 @@ static void setup(void) {
     assert(Q.bytes == sizeof(row));
     memcpy(&row, Q.data, sizeof(row));
     assert(row.version == 2 && row.size == sizeof(row) && !row.value && row.visible && row.enabled);
-    if (orientation() || highlight()) {
-        assert(row.place == (highlight() ? FX_Z63_MENU_PLACE_CAT_PHOTO : FX_Z63_MENU_PLACE_CAT_VIDEO) && row.control == FX_Z63_MENU2_CONTROL_LIST);
-        assert(!row.option_count && !plugin.refresh_ms && plugin.version == (highlight() ? HIGHLIGHT_VERSION : ORIENTATION_VERSION));
+    if (is_list_plugin()) {
+        uint32_t want_place = highlight() ? FX_Z63_MENU_PLACE_CAT_PHOTO :
+                              (spaf() ? FX_Z63_MENU_PLACE_CAT_FOCUS : FX_Z63_MENU_PLACE_CAT_VIDEO);
+        uint32_t want_ver = highlight() ? HIGHLIGHT_VERSION :
+                            (spaf() ? FX_SPAF_VERSION : ORIENTATION_VERSION);
+        assert(row.place == want_place && row.control == FX_Z63_MENU2_CONTROL_LIST);
+        assert(!row.option_count && !plugin.refresh_ms && plugin.version == want_ver);
     } else {
         assert(row.control == FX_Z63_MENU2_CONTROL_CHOICE && row.option_count == 2);
     }
@@ -296,7 +349,7 @@ static void setup(void) {
     cfg_read_boot();
     uint32_t saved[3];
     int restored = cfg_len == Z502_CFG_BYTES && z502_cfg_decode(cfg_data, cfg_len, plugin.cfg, saved);
-    if (restored && saved[0] >= ((orientation() || highlight()) ? count() : 2u)) restored = 0;
+    if (restored && saved[0] >= (is_list_plugin() ? count() : 2u)) restored = 0;
     if (restored && saved[0]) {
         expect(FX_BIND_OPEN, 1, 0);
         assert(!strcmp((const char *)Q.data, plugin.service));
@@ -306,7 +359,7 @@ static void setup(void) {
         step();
         update(1, label);
     } else {
-        if (orientation() || highlight()) update(0, "Off");
+        if (is_list_plugin()) update(0, "Off");
         poll();
     }
     /* Restored periodic monitors are sampled at APPLY; keep their first idle
@@ -539,7 +592,7 @@ int main(int argc, char **argv) {
     step();
     if (!bad) {
         update(1, label);
-        if (orientation() || highlight()) {
+        if (is_list_plugin()) {
             choose(1); /* Already active. No second open or duplicate SET. */
             update(1, label);
             for (unsigned turn = 2; turn < count(); ++turn) {

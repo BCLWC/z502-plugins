@@ -171,8 +171,10 @@ static void finish_cfg_write(int ok) {
 static void rollback(void) {
     st.failed = 1u;
     st.restoring = 0u;
-    st.want_mode = st.mode;
+    st.mode = FX_Z502_GYRO_OFF;
+    st.want_mode = FX_Z502_GYRO_OFF;
     st.want_orient = st.orient;
+    st.status.state = FX_Z502_GYRO_ST_IDLE;
     st.cfg_dirty = 0u;
     st.phase = st.service ? PH_SRV_CLOSE : PH_UPDATE;
 }
@@ -375,7 +377,12 @@ static int consume(const FxServiceReply *reply) {
         return 1;
     }
     if (reply->result != FX_OK) {
-        if (st.phase == PH_SRV_OPEN || st.phase == PH_SRV_CONFIG || st.phase == PH_SRV_QUERY) {
+        if (st.phase == PH_SRV_QUERY) {
+            if (reply->result == FX_STALE || reply->result == FX_INTERRUPTED) rollback();
+            else st.phase = PH_UPDATE;
+            return 1;
+        }
+        if (st.phase == PH_SRV_OPEN || st.phase == PH_SRV_CONFIG) {
             rollback();
             return 1;
         }
