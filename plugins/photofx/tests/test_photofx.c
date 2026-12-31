@@ -317,21 +317,32 @@ static void done(uint32_t changed) {
     assert(d.lease == 9u && d.changed == changed);
 }
 
+static void apply_fx(uint32_t expected_flags, uint32_t result) {
+    expect(PHOTO_H, FX_PHOTO_APPLY_FX);
+    GET(FxPhotoFxApply, fx);
+    assert(fx.lease == 9u && fx.flags == expected_flags && !fx.reserved0);
+    if (expected_flags & FX_PHOTO_FX_GRAIN) assert(fx.grain_tile == (uintptr_t)s.dsp.grain_tile);
+    if (expected_flags & FX_PHOTO_FX_MIST) assert(fx.mist_core == (uintptr_t)s.dsp.core);
+    if (expected_flags & FX_PHOTO_FX_STAMP) {
+        assert(fx.date_mask == (uintptr_t)s.dsp.u.date.mask);
+        assert(fx.date_glow == (uintptr_t)s.dsp.u.date.glow);
+    }
+    r->result = result;
+}
+
 static void test_picture_and_status(void) {
-    /* Mist + Grain (no date) -> 100% Y-only at 32-row strips! */
+    /* Mist + Grain (no date) -> Pass 1 in 8-row chunks, then 1x FX_PHOTO_APPLY_FX fast path! */
     uint32_t w0_mg = PFX_GRAIN_L3 | (PFX_GRAIN_MEDIUM << 8) | (PFX_MIST_HDF_STRONG << 16);
     boot_armed(w0_mg, GRAIN_LEVEL);
     offer(photo_dim(64u, 35u));
-    /* width=64 -> cell=4, pass1_first=2, pass1_step=4 -> rows {2,6,10,14,18,22,26,30,34} = 9 samples in 1 READ! */
-    pass1_read(2, 9, 4, 64u);
-    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0); r->result = FX_BUSY;
-    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0);
-    rows_c(FX_PHOTO_WRITE, 0, 32, 64u, 0);
-    rows_c(FX_PHOTO_READ, 32, 3, 64u, 0);
-    rows_c(FX_PHOTO_WRITE, 32, 3, 64u, 0);
+    /* width=64 -> cell=4, pass1_first=2, pass1_step=4 -> rows {2,6,10,14,18,22,26,30,34} = 8 + 1 samples */
+    pass1_read(2, 8, 4, 64u);
+    pass1_read(34, 1, 4, 64u);
+    apply_fx(FX_PHOTO_FX_GRAIN | FX_PHOTO_FX_MIST, FX_BUSY);
+    apply_fx(FX_PHOTO_FX_GRAIN | FX_PHOTO_FX_MIST, FX_OK);
     done(1);
     show(GRAIN_LEVEL);
-    assert(s.done_count == 1u && s.last_refused == 0u);
+    assert(s.done_count == 1u && s.last_refused == 0u && !s.no_apply_fx);
 
     /* Burst report updates skip_count and status row immediately */
     offer((FxPhotoPicture){.refused = FX_PHOTO_BURST});
@@ -339,15 +350,17 @@ static void test_picture_and_status(void) {
     assert(s.skip_count == 1u && s.last_refused == FX_PHOTO_BURST);
     empty_take(); off_now();
 
-    /* Date stamp on 192x128: non-stamp rows run 32-row Y-only; ONLY stamp rows read/write C-plane! */
+    /* Date stamp on 192x128: older Port returning FX_ARGUMENT for APPLY_FX falls back to 8-row Y-only / 4-row Y+C! */
     boot_armed((PFX_GRAIN_MEDIUM << 8) | (PFX_DATE_YYMMDD << 24), DATE);
     offer(photo_dim(192u, 128u));
     answer_time(FX_OK, (FxPhotoTime){.year = 2026, .month = 12, .day = 29, .hour = 22, .minute = 35, .valid = 1});
-    rows_c(FX_PHOTO_READ, 0, 32, 192u, 0); /* consumes TIME_QUERY -> begin_photo() */
+    apply_fx(FX_PHOTO_FX_STAMP, FX_ARGUMENT);
+    rows_c(FX_PHOTO_READ, 0, 8, 192u, 0); /* consumes FX_ARGUMENT -> sets no_apply_fx & falls back */
+    assert(s.no_apply_fx == 1u);
     assert(s.dsp.stamp_on && s.dsp.stamp_y0 > 64u && s.dsp.stamp_y1 < 128u);
-    rows_c(FX_PHOTO_WRITE, 0, 32, 192u, 0);
+    rows_c(FX_PHOTO_WRITE, 0, 8, 192u, 0);
     uint32_t seen_y_only = 1u, seen_yc = 0u;
-    for (uint32_t f = 32u; f < 128u; ) {
+    for (uint32_t f = 8u; f < 128u; ) {
         int need_c = 0;
         uint32_t cnt = pfx_strip_rows(&s.dsp, f, &need_c);
         rows_c(FX_PHOTO_READ, f, cnt, 192u, need_c);
@@ -355,13 +368,13 @@ static void test_picture_and_status(void) {
         if (need_c) ++seen_yc; else ++seen_y_only;
         f += cnt;
     }
-    assert(seen_y_only >= 3u && seen_yc >= 1u);
+    assert(seen_y_only >= 8u && seen_yc >= 1u);
     done(1);
     show(DATE);
     empty_take(); off_now();
 
     /* Older Port returning FX_ARGUMENT for FX_PHOTO_TIME skips date gracefully:
-     * zero READ/WRITE calls, DONE(changed=0), done_count unchanged! */
+     * zero READ/WRITE/APPLY_FX calls, DONE(changed=0), done_count unchanged! */
     boot_armed((PFX_GRAIN_MEDIUM << 8) | (PFX_DATE_YYMMDD << 24), DATE);
     offer(photo_dim(64u, 35u));
     answer_time(FX_ARGUMENT, (FxPhotoTime){0});
@@ -373,7 +386,7 @@ static void test_picture_and_status(void) {
 static void test_error_paths(void) {
     boot_armed(PFX_GRAIN_L2 | (PFX_GRAIN_MEDIUM << 8), GRAIN_LEVEL);
     offer(photo_dim(64u, 35u));
-    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0); r->result = FX_STALE;
+    apply_fx(FX_PHOTO_FX_GRAIN, FX_STALE);
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     close_binding(PHOTO_H);
     show(GRAIN_LEVEL);
@@ -387,7 +400,7 @@ static void test_error_paths(void) {
 
     /* Stop event cleans up cleanly */
     offer(photo_dim(64u, 35u));
-    rows_c(FX_PHOTO_READ, 0, 32, 64u, 0);
+    expect(PHOTO_H, FX_PHOTO_APPLY_FX);
     api.event = FX_EVENT_STOP;
     expect(PHOTO_H, FX_PHOTO_UNREGISTER);
     close_binding(PHOTO_H);
@@ -399,6 +412,6 @@ int main(void) {
     test_config_and_ux();
     test_picture_and_status();
     test_error_paths();
-    printf("PhotoFX v0.3.0 host: cursor retention, debounced save, 32-row Y-only Mist/Grain, stamp-only C, RTC OK; state %zu B\n", sizeof s);
+    printf("PhotoFX v0.4.0 host: cursor retention, debounced save, APPLY_FX fast path + 8-row fallback, stamp-only C, RTC OK; state %zu B\n", sizeof s);
     return 0;
 }

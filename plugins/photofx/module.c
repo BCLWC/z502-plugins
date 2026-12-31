@@ -18,7 +18,7 @@ enum Note { NONE, NO_PORT, INTERRUPTED, UNSAVED };
 enum Phase {
     MENU_BIND, MENU_REGISTER, INITIAL_LIST, LIST, POLL,
     CARD_BIND, FILE_OPEN, FILE_READ, FILE_WRITE, FILE_CLOSE, CARD_RELEASE,
-    PHOTO_BIND, REGISTER, TAKE, TIME_QUERY, PASS1_READ, READ_ROWS, WRITE_ROWS,
+    PHOTO_BIND, REGISTER, TAKE, TIME_QUERY, PASS1_READ, APPLY_FX, READ_ROWS, WRITE_ROWS,
     DONE, UNREGISTER, RELEASE
 };
 
@@ -42,7 +42,7 @@ static struct {
     uint32_t selected_row;
     uint32_t saved0, saving, transfer_ok, dirty_cfg, cfg_rd_tries;
     uint32_t save_pending, save_ticks;
-    uint32_t done_count, skip_count, last_refused, status_dirty;
+    uint32_t done_count, skip_count, last_refused, status_dirty, no_apply_fx;
     FxPhotoPicture picture;
     PfxDateTime time_now;
     uint32_t first, pass1_first;
@@ -57,7 +57,7 @@ _Static_assert(CHOICES <= FX_Z63_MENU2_LIST_CHUNK, "one atomic list update");
 _Static_assert(PFX_ROWS_Y_ONLY <= FX_PHOTO_ROWS_MAX, "Y-only strip fits READ/WRITE");
 _Static_assert(PFX_ROWS_YC * 2u == PFX_ROWS_Y_ONLY, "shared strip splits cleanly into Y+C");
 _Static_assert(STRIP_POOL_BYTES >= sizeof(PfxGrainBakeScratch), "strip pool holds grain bake scratch");
-_Static_assert(sizeof s <= 448u * 1024u, "PhotoFX v0.3.0 resident state budget");
+_Static_assert(sizeof s <= 310u * 1024u, "PhotoFX v0.4.0 resident state budget");
 
 static PfxSettings default_settings(void) {
     return (PfxSettings){ .grain_size = PFX_GRAIN_MEDIUM };
@@ -320,6 +320,36 @@ static FxResult submit(const FxServiceModule *a) {
         };
         return call(a, s.photo, FX_PHOTO_READ, &rows, sizeof rows);
     }
+    case APPLY_FX: {
+        FxPhotoFxApply q = { .lease = s.picture.lease };
+        if (s.dsp.grain_level) {
+            q.flags |= FX_PHOTO_FX_GRAIN;
+            q.grain_ox = s.dsp.grain_ox;
+            q.grain_oy = s.dsp.grain_oy;
+            q.grain_tile = (uintptr_t)s.dsp.grain_tile;
+        }
+        if (s.dsp.mist) {
+            q.flags |= FX_PHOTO_FX_MIST;
+            q.cell_shift = s.dsp.cell_shift;
+            q.gw = s.dsp.gw;
+            q.gh = s.dsp.gh;
+            q.mist_core = (uintptr_t)s.dsp.core;
+        }
+        if (s.dsp.stamp_on) {
+            q.flags |= FX_PHOTO_FX_STAMP;
+            q.posture = s.dsp.posture;
+            q.stamp_mw = s.dsp.stamp_mw;
+            q.stamp_w = s.dsp.stamp_w;
+            q.stamp_h = s.dsp.stamp_h;
+            q.stamp_x0 = s.dsp.stamp_x0;
+            q.stamp_y0 = s.dsp.stamp_y0;
+            q.stamp_x1 = s.dsp.stamp_x1;
+            q.stamp_y1 = s.dsp.stamp_y1;
+            q.date_mask = (uintptr_t)s.dsp.u.date.mask;
+            q.date_glow = (uintptr_t)s.dsp.u.date.glow;
+        }
+        return call(a, s.photo, FX_PHOTO_APPLY_FX, &q, sizeof q);
+    }
     case READ_ROWS:
     case WRITE_ROWS: {
         int need_c = 0;
@@ -423,7 +453,7 @@ static void begin_photo(void) {
         return;
     }
     s.pass1_first = pfx_pass1_first(&s.dsp);
-    s.phase = pfx_needs_pass1(&s.dsp) ? PASS1_READ : READ_ROWS;
+    s.phase = pfx_needs_pass1(&s.dsp) ? PASS1_READ : (s.no_apply_fx ? READ_ROWS : APPLY_FX);
 }
 
 static void take_picture(const FxServiceReply *r) {
@@ -616,8 +646,21 @@ static int consume(const FxServiceReply *r) {
             if (s.pass1_first >= s.picture.height) {
                 pfx_finish_pass1(&s.dsp);
                 s.first = 0u;
-                s.phase = READ_ROWS;
+                s.phase = s.no_apply_fx ? READ_ROWS : APPLY_FX;
             }
+        }
+        break;
+    case APPLY_FX:
+        if (ok) {
+            s.first = s.picture.height;
+            s.phase = DONE;
+        } else if (r->result == FX_ARGUMENT || r->result == FX_CAPABILITY) {
+            s.no_apply_fx = 1u;
+            s.first = 0u;
+            s.phase = READ_ROWS;
+        } else {
+            disarm(INTERRUPTED);
+            if (r->result != FX_STALE && r->result != FX_STATE) s.phase = DONE;
         }
         break;
     case READ_ROWS:

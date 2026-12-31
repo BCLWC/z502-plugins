@@ -1,7 +1,7 @@
 {
   "id": "photofx",
   "feature": "z502.photofx",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "service": "camera.photo.finish",
   "menu": "custom",
   "native_stack_bytes": 32768,

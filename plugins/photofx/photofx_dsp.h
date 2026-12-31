@@ -25,8 +25,8 @@
 
 #define PFX_WIDTH           6000u
 #define PFX_MAX_HEIGHT      4200u
-#define PFX_ROWS_YC         16u
-#define PFX_ROWS_Y_ONLY     32u
+#define PFX_ROWS_YC         4u
+#define PFX_ROWS_Y_ONLY     8u
 #define PFX_ROWS            PFX_ROWS_Y_ONLY
 
 /* 16x16 diffusion grid for up to 6000x4200 (4x finer than v0.2.0's 32x32 grid) */
