@@ -1,0 +1,9 @@
+{
+  "id": "lensinfo",
+  "feature": "z502.lens_info",
+  "version": "0.1.0",
+  "service": "camera.lens.info",
+  "menu": "list",
+  "extra_services": ["card.files"],
+  "summary": "Live focal length and focus distance overlay HUD on LCD and EVF."
+}

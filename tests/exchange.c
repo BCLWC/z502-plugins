@@ -11,6 +11,7 @@
 #include "port_iso_double.h"
 #include "port_face_dpad.h"
 #include "port_spaf.h"
+#include "port_lens_info.h"
 
 extern int fenestra_module_entry(const FxModuleServices *);
 static FxServiceExchange ex;
@@ -163,22 +164,31 @@ static int spaf(void) {
     return !strcmp(plugin.service, FX_SPAF_SVC);
 }
 
+static int lens_info(void) {
+    return !strcmp(plugin.service, FX_LENS_INFO_SVC);
+}
+
 static int is_list_plugin(void) {
-    return orientation() || highlight() || spaf();
+    return orientation() || highlight() || spaf() || lens_info();
 }
 
 static const char *const turns[] = {"Off", "90 CW", "90 CCW", "180", "Auto"};
 static const char *const trims[] = {"Off", "-1/3 EV", "-1 EV", "-2 EV", "+1/3 EV", "+1 EV", "+2 EV"};
 static const char *const spaf_labels[] = {"Off", "3x3 + Dual", "1x1 + Dual", "3x3 Single", "1x1 Single"};
+static const char *const lens_labels[] = {
+    "Off", "Top-L (m)", "Top-R (m)", "Bot-L (m)", "Bot-R (m)",
+    "Top-L (35eq/m)", "Top-R (35eq/m)", "Bot-L (35eq/m)", "Top-L (ft)", "Top-R (ft)"
+};
 static unsigned count(void) {
     if (highlight()) return sizeof(trims) / sizeof(*trims);
     if (spaf()) return sizeof(spaf_labels) / sizeof(*spaf_labels);
+    if (lens_info()) return sizeof(lens_labels) / sizeof(*lens_labels);
     return sizeof(turns) / sizeof(*turns);
 }
 
 static void update(uint32_t value, const char *label) {
     if (is_list_plugin()) {
-        const char *const *names = highlight() ? trims : (spaf() ? spaf_labels : turns);
+        const char *const *names = highlight() ? trims : (spaf() ? spaf_labels : (lens_info() ? lens_labels : turns));
         expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(LIST_SET));
         FxZ63Menu2ListChunk chunk;
         assert(Q.bytes == sizeof(chunk));
@@ -299,6 +309,35 @@ static const char *service(uint32_t on) {
         response(FX_OK, 0, &st, sizeof(st));
         return spaf_labels[on];
     }
+    if (lens_info()) {
+        static const FxLensInfoConfig want[] = {
+            {0u, FX_LENS_UNIT_METERS, 0u, FX_LENS_POS_TL},
+            {1u, FX_LENS_UNIT_METERS, 0u, FX_LENS_POS_TL},
+            {1u, FX_LENS_UNIT_METERS, 0u, FX_LENS_POS_TR},
+            {1u, FX_LENS_UNIT_METERS, 0u, FX_LENS_POS_BL},
+            {1u, FX_LENS_UNIT_METERS, 0u, FX_LENS_POS_BR},
+            {1u, FX_LENS_UNIT_METERS, 1u, FX_LENS_POS_TL},
+            {1u, FX_LENS_UNIT_METERS, 1u, FX_LENS_POS_TR},
+            {1u, FX_LENS_UNIT_METERS, 1u, FX_LENS_POS_BL},
+            {1u, FX_LENS_UNIT_FEET,   0u, FX_LENS_POS_TL},
+            {1u, FX_LENS_UNIT_FEET,   0u, FX_LENS_POS_TR},
+        };
+        assert(on < count());
+        FxLensInfoStatus st = {
+            FX_LENS_INFO_VERSION, sizeof(st), 0u, 0u, want[on], 500u, 0u, 1850u, 6070u, 0, 0u
+        };
+        if (on == 0u) {
+            assert(Q.arg[2] == FX_LENS_INFO_RESTORE && Q.bytes == 0);
+        } else {
+            FxLensInfoConfig s;
+            assert(Q.arg[2] == FX_LENS_INFO_SET && Q.bytes == sizeof(s));
+            memcpy(&s, Q.data, sizeof(s));
+            assert(s.enabled == want[on].enabled && s.unit == want[on].unit &&
+                   s.eq35 == want[on].eq35 && s.position == want[on].position);
+        }
+        response(FX_OK, 0, &st, sizeof(st));
+        return lens_labels[on];
+    }
     assert(on && Q.bytes == 0);
     if (!strcmp(plugin.service, PORT_POWER_SERVICE)) {
         assert(Q.arg[2] == PORT_POWER_READ);
@@ -335,9 +374,11 @@ static void setup(void) {
     assert(row.version == 2 && row.size == sizeof(row) && !row.value && row.visible && row.enabled);
     if (is_list_plugin()) {
         uint32_t want_place = highlight() ? FX_Z63_MENU_PLACE_CAT_PHOTO :
-                              (spaf() ? FX_Z63_MENU_PLACE_CAT_FOCUS : FX_Z63_MENU_PLACE_CAT_VIDEO);
+                              (spaf() ? FX_Z63_MENU_PLACE_CAT_FOCUS :
+                              (lens_info() ? FX_Z63_MENU_PLACE_CAT_ASSIST : FX_Z63_MENU_PLACE_CAT_VIDEO));
         uint32_t want_ver = highlight() ? HIGHLIGHT_VERSION :
-                            (spaf() ? FX_SPAF_VERSION : ORIENTATION_VERSION);
+                            (spaf() ? FX_SPAF_VERSION :
+                            (lens_info() ? FX_LENS_INFO_VERSION : ORIENTATION_VERSION));
         assert(row.place == want_place && row.control == FX_Z63_MENU2_CONTROL_LIST);
         assert(!row.option_count && !plugin.refresh_ms && plugin.version == want_ver);
     } else {

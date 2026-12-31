@@ -168,6 +168,20 @@
       "source_dir": "plugins/language"
     },
     {
+      "name": "lens_info",
+      "id": "lensinfo",
+      "feature": "z502.lens_info",
+      "version": "0.1.0",
+      "menu": "list",
+      "required_services": [
+        "z63.menu",
+        "camera.lens.info",
+        "card.files"
+      ],
+      "default_state": "disabled",
+      "source_dir": "plugins/lens_info"
+    },
+    {
       "name": "memory",
       "id": "memory",
       "feature": "z502.memory",
