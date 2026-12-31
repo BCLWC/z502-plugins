@@ -224,6 +224,50 @@ static void as_measured(void) {
     }
 }
 
+/* Hue-selective neutral B&W LUTs: compare ZeroChroma+dY against the MONO matrix-only path on the same LUT. */
+static double bw_filter(int kind) {
+    raw.grid = 33;
+    for (int i = 0; i < 33 * 33 * 33; ++i) {
+        const double c[3] = {i % 33 / 32.0, i / 33 % 33 / 32.0, i / 1089 / 32.0};
+        const double y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        const double u = 0.564 * (c[2] - y), v = 0.713 * (c[0] - y), m = root(u * u + v * v);
+        double out_y;
+        if (kind == 0) {
+            /* High-contrast red-filter B&W (Tri-X style: brighten reds/oranges, darken blues/cyans) */
+            const double w = 0.62 * c[0] + 0.30 * c[1] + 0.08 * c[2];
+            const double boosted = w + 0.18 * (v - 0.85 * u);
+            const double cl = fmin(1.0, fmax(0.0, boosted));
+            out_y = cl * cl * (3.0 - 2.0 * cl);
+        } else {
+            /* Non-linear hue-selective B&W: impossible for a 3x3 matrix alone (depends on cos(2h)) */
+            const double c1 = m > 0.0 ? u / m : 1.0, s1 = m > 0.0 ? v / m : 0.0;
+            const double c2 = c1 * c1 - s1 * s1;
+            const double cl = fmin(1.0, fmax(0.0, y + 0.45 * m * c2));
+            out_y = 0.03 + 0.94 * cl;
+        }
+        const uint16_t q = (uint16_t)(out_y * 65535.0 + 0.5);
+        raw.node[i][0] = raw.node[i][1] = raw.node[i][2] = q;
+    }
+    const double d_grid = fit((LutRecipe){.base = &raw});
+    const double d_nat = natural();
+    assert(!(fit_.best.flags & COLOR_LUT_GRADE_MONO));
+    int nonzero_dy = 0;
+    for (int i = 0; i < 32; ++i) {
+        for (int k = 0; k < 4; ++k) assert(fit_.best.chroma[k][i] == 0);
+        if (fit_.best.chroma[4][i] || fit_.best.chroma[5][i]) nonzero_dy = 1;
+    }
+    assert(nonzero_dy);
+    for (int i = 0; i < 64; ++i) {
+        V3 in, x, got;
+        color_at(0.2f + 0.15f * (float)(i / 16), (float)(i % 16) * 2.0f, 0.7f, in);
+        source(in[0], in[1], in[2], x);
+        forward(&fit_.best, x, got);
+        assert(size(got[0] - got[1]) < 1e-5f && size(got[1] - got[2]) < 1e-5f);
+    }
+    printf("bw_filter %d: grid %.2f, natural %.2f (ZeroChroma+dY)\n", kind, d_grid, d_nat);
+    return d_nat;
+}
+
 int main(void) {
     as_measured();
     static const double limit[9] = {0.1, 1.3, 2, 1e9, 1e9, 1e9, 1.3, 1e9, 1e9};
@@ -239,6 +283,9 @@ int main(void) {
     printf("film: bright skies %.2f\n", as_sky);
     assert(as_sky < 2.2);                      /* 2.73 without them in the fit */
     assert(as_film < 0.8);                      /* 1.53 before 0.10.0 */
+    const double bw_red = bw_filter(0);
+    const double bw_nl = bw_filter(1);
+    assert(bw_red < 1.0 && bw_nl < 0.3);     /* MONO-only: natural 3.04 (grid 8.00) and 2.30 (grid 6.66) */
     /* the other parts of a recipe, alone and all at their ends */
     cube_of(1);
     assert(fit((LutRecipe){.wb_ab = 5, .shadow = 2}) < 1.2);

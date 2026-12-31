@@ -13,6 +13,8 @@ typedef struct {
     float loss;
     const LutBake *from;
     uint32_t prepared, seed, at, moved, part, way;  /* what comes next */
+    uint32_t mono_phase;                            /* 0: color/toned mono, 1: matrix search, 2..3: ZeroChroma+dY, 4: done */
+    int16_t mono_matrix[9];                         /* best matrix from mono search before ZeroChroma+dY trials */
     float sum;                                      /* of the trial, as far as it is */
     float own[32][6], both[32][6], pull[32][3], border[32][3];     /* for its hue sectors */
     float grey[FIT_GREYS][3];
