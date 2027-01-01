@@ -164,7 +164,7 @@ static const uint8_t options[ROWS] = {BG_OPTIONS, PALETTES, FONT_OPTIONS, 2u, 2u
 enum Phase {
     MENU_BIND, REGISTER, LIST, POLL,
     CFG_BIND, CFG_ROPEN, CFG_READ, CFG_RCLOSE, CFG_WOPEN, CFG_WRITE, CFG_WCLOSE,
-    THEME_BIND, QUERY, FILE_BIND, OPEN, READ_HEADER, BEGIN_TX,
+    THEME_BIND, THEME_RELEASE, QUERY, FILE_BIND, OPEN, READ_HEADER, BEGIN_TX,
     COLOURS_ACCENT, COLOURS_CHROME, ICONS, BACKGROUND, FONT_LIST, FONT_DATA,
     READ_ITEM, SEND_ITEM, EOF_CHECK, CLOSE_FILE, RELEASE_FILE,
     COMMIT_TX, VERIFY, ABORT_TX, REVERT, SWEEP, LOOK, TELL
@@ -512,6 +512,8 @@ static FxResult submit(const FxServiceModule *a) {
     }
     case REVERT:
         return call(a, s.theme, PORT_THEME_REVERT, 0, 0u);
+    case THEME_RELEASE:
+        return release(a, s.theme);
     }
     return FX_STATE;
 }
@@ -893,6 +895,21 @@ static int consume(const FxServiceReply *r) {
                    s.phase == COMMIT_TX ? (uint32_t)(r->value[0] << 8 | r->value[1]) : 0u;       /* what was left out, and why */
     const int ok = r->result == FX_OK;
     const uint64_t v = r->value[0];
+    const int theme_phase =
+        s.phase == QUERY || s.phase == VERIFY || s.phase == BEGIN_TX ||
+        s.phase == COLOURS_ACCENT || s.phase == COLOURS_CHROME || s.phase == ICONS ||
+        s.phase == BACKGROUND || s.phase == FONT_LIST || s.phase == FONT_DATA ||
+        s.phase == SEND_ITEM || s.phase == COMMIT_TX || s.phase == ABORT_TX ||
+        s.phase == REVERT || s.phase == SWEEP || s.phase == LOOK || s.phase == TELL;
+    const int theme_non_tx =
+        s.phase == QUERY || s.phase == VERIFY || s.phase == BEGIN_TX ||
+        s.phase == REVERT || s.phase == SWEEP || s.phase == LOOK || s.phase == TELL;
+    if (s.theme && theme_phase &&
+        (r->result == FX_INTERRUPTED || (r->result == FX_STALE && theme_non_tx))) {
+        s.tx = 0u;
+        s.phase = THEME_RELEASE;
+        return 1;
+    }
     switch (s.phase) {
     case MENU_BIND:
         if (!ok || !v) return 0;
@@ -1074,6 +1091,14 @@ static int consume(const FxServiceReply *r) {
         if (s.next != SWITCH_TO)
             s.next = any(&s.target) ? RETURN_MENU : SAVE_CHOICE;
         advance();
+        break;
+    case THEME_RELEASE:
+        s.theme = 0u;
+        s.tx = 0u;
+        s.active = (Choice){0};
+        s.bg_crc = s.key = 0u;
+        if (!any(&s.target)) { s.next = SAVE_CHOICE; s.note = FINE; advance(); }
+        else fail(NO_PORT);
         break;
     case SWEEP:
         s.phase = POLL;

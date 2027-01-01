@@ -765,6 +765,15 @@ static int consume(const FxServiceReply *reply) {
             st.phase = PH_UPDATE;
             return 1;
         }
+        if (st.phase == PH_SRV_CLEAR &&
+            (reply->result == FX_STALE || reply->result == FX_INTERRUPTED)) {
+            st.mode = FX_Z502_REC_BEEP_OFF;
+            st.failed = 0u;
+            st.cfg_dirty = 1u;
+            st.cfg_tries = 0u;
+            st.phase = PH_SRV_CLOSE;
+            return 1;
+        }
         if (st.phase == PH_SRV_OPEN || st.phase == PH_SRV_CONFIG ||
             st.phase == PH_SRV_PREVIEW || st.phase == PH_SRV_CLEAR) {
             rollback();

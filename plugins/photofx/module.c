@@ -498,7 +498,8 @@ static void take_picture(const FxServiceReply *r) {
 static int consume(const FxServiceReply *r) {
     int ok = r->result == FX_OK;
     uint64_t v = r->value[0];
-    if (r->result == FX_BUSY && s.retries < RETRIES) { ++s.retries; return 1; }
+    if (r->result == FX_BUSY &&
+        (s.retries < RETRIES || s.phase == UNREGISTER || s.phase == RELEASE)) { ++s.retries; return 1; }
     s.retries = 0u;
     switch (s.phase) {
     case MENU_BIND:
