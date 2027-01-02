@@ -16,7 +16,7 @@ enum { LEASE_MS = 10000, RETRIES = 4, SAVE_DEBOUNCE_TICKS = 3 };
 enum Choice { OFF, GRAIN_LEVEL, GRAIN_SIZE, MIST, DATE, STATUS, CHOICES };
 enum Note { NONE, NO_PORT, INTERRUPTED, UNSAVED };
 enum Phase {
-    MENU_BIND, MENU_REGISTER, INITIAL_LIST, LIST, POLL,
+    MENU_BIND, MENU_REGISTER, INITIAL_LIST, LIST, POLL, UNLOAD_SELF,
     CARD_BIND, FILE_OPEN, FILE_READ, FILE_WRITE, FILE_CLOSE, CARD_RELEASE,
     PHOTO_BIND, REGISTER, TAKE, TIME_QUERY, PASS1_READ, APPLY_FX, READ_ROWS, WRITE_ROWS,
     DONE, UNREGISTER, RELEASE
@@ -41,7 +41,7 @@ static struct {
     PfxSettings active, photo_active;
     uint32_t selected_row;
     uint32_t saved0, saving, transfer_ok, dirty_cfg, cfg_rd_tries;
-    uint32_t save_pending, save_ticks;
+    uint32_t save_pending, save_ticks, want_self_unload;
     uint32_t done_count, skip_count, last_refused, status_dirty, no_apply_fx;
     FxPhotoPicture picture;
     PfxDateTime time_now;
@@ -277,6 +277,8 @@ static FxResult submit(const FxServiceModule *a) {
         FxZ63MenuHandle h = {s.row, 0u};
         return menu(a, FX_Z63_MENU2_EVENT, &h, sizeof h);
     }
+    case UNLOAD_SELF:
+        return menu(a, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     case CARD_BIND:
         return fx_sdk_open(&s.client, a, Z502_CFG_BINDING, Z502_CFG_VERSION);
     case FILE_OPEN: {
@@ -407,21 +409,26 @@ static void choose(uint32_t choice) {
         s.active = default_settings();
         s.last_refused = 0u;
         s.dirty_cfg = 1u;
+        s.want_self_unload = 1u;
         apply_change(1u);
         break;
     case GRAIN_LEVEL:
+        s.want_self_unload = 0u;
         s.active.grain_level = (s.active.grain_level + 1u) % PFX_GRAIN_LEVEL_COUNT;
         apply_change(0u);
         break;
     case GRAIN_SIZE:
+        s.want_self_unload = 0u;
         s.active.grain_size = (s.active.grain_size + 1u) % PFX_GRAIN_SIZE_COUNT;
         apply_change(0u);
         break;
     case MIST:
+        s.want_self_unload = 0u;
         s.active.mist = (s.active.mist + 1u) % PFX_MIST_COUNT;
         apply_change(0u);
         break;
     case DATE:
+        s.want_self_unload = 0u;
         s.active.date = (s.active.date + 1u) % PFX_DATE_COUNT;
         apply_change(0u);
         break;
@@ -438,9 +445,9 @@ static void choose(uint32_t choice) {
 static void begin_photo(void) {
     s.first = 0u;
     s.pass1_first = 0u;
-    pfx_begin_ex(&s.dsp, s.picture.width, s.picture.height,
-                 s.picture.posture, photo_seed(), s.photo_active, s.time_now,
-                 &s.buf.bake);
+    pfx_begin_photo(&s.dsp, s.picture.width, s.picture.height,
+                    s.picture.posture, photo_seed(), s.photo_active, s.time_now,
+                    &s.buf.bake, s.picture.step != 0u);
     if (!s.dsp.width) {
         ++s.skip_count;
         s.last_refused = FX_PHOTO_SIZE;
@@ -545,7 +552,13 @@ static int consume(const FxServiceReply *r) {
             }
         } else if (s.status_dirty) {
             s.phase = LIST;
+        } else if (s.want_self_unload && !any_enabled(s.active) && !s.photo && !s.saving) {
+            s.want_self_unload = 0u;
+            s.phase = UNLOAD_SELF;
         }
+        break;
+    case UNLOAD_SELF:
+        s.phase = POLL;
         break;
     case CARD_BIND:
         if (ok && v) { s.card = v; s.phase = FILE_OPEN; }
@@ -686,8 +699,8 @@ static int consume(const FxServiceReply *r) {
         if (!ok || s.note == INTERRUPTED) {
             disarm(INTERRUPTED);
         } else {
-            if (changed) { ++s.done_count; s.last_refused = 0u; s.status_dirty = 1u; }
-            s.phase = s.status_dirty ? LIST : POLL;
+            if (changed && !s.picture.step) { ++s.done_count; s.last_refused = 0u; s.status_dirty = 1u; }
+            s.phase = s.status_dirty ? LIST : (s.picture.step && s.photo ? TAKE : POLL);
         }
         break;
     }

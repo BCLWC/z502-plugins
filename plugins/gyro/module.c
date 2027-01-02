@@ -27,6 +27,7 @@ enum Phase {
     PH_REGISTER,
     PH_UPDATE,
     PH_POLL,
+    PH_UNLOAD_SELF,
     PH_SRV_OPEN,
     PH_SRV_CONFIG,
     PH_SRV_QUERY,
@@ -47,7 +48,7 @@ static struct {
     uint64_t menu, service, cfg, cfg_file;
     uint32_t owner, generation, row, retries, stopping, failed;
     uint32_t mode, orient, want_mode, want_orient;
-    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring, self_unload;
     FxZ502GyroStatus status;
 } st;
 
@@ -219,6 +220,8 @@ static FxResult submit(const FxServiceModule *api) {
                                FX_Z502_GYRO_OP_CLEAR, 0u, 0, 0u);
     case PH_SRV_CLOSE:
         return fx_sdk_platform(&st.client, api, FX_BIND_CLOSE, st.service, 0u, 0u, 0, 0u);
+    case PH_UNLOAD_SELF:
+        return menu_call(api, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     case PH_CFG_BIND:
         return fx_sdk_open(&st.client, api, Z502_CFG_BINDING, Z502_CFG_VERSION);
     case PH_CFG_RD_OPEN: {
@@ -287,14 +290,17 @@ static int handle_menu_event(const FxServiceReply *reply) {
         if (item == FX_Z502_GYRO_OFF) {
             st.mode = FX_Z502_GYRO_OFF;
             st.status.state = FX_Z502_GYRO_ST_IDLE;
+            st.self_unload = 1u;
             start_cfg_write();
             if (st.service) st.phase = PH_SRV_CLEAR;
         } else {
+            st.self_unload = 0u;
             st.phase = st.service ? PH_SRV_CONFIG : PH_SRV_OPEN;
         }
         return 1;
     }
     if (item == GY_ITEM_ORIENT) {
+        st.self_unload = 0u;
         st.want_orient = (st.orient + 1u) % FX_Z502_GYRO_ORIENT_COUNT;
         st.want_mode = st.mode;
         if (st.service && st.mode != FX_Z502_GYRO_OFF) {
@@ -369,10 +375,17 @@ static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && st.retries++ < 3u) return 1;
     st.retries = 0u;
     if (st.phase >= PH_CFG_BIND) return consume_cfg(reply);
+    if (st.phase == PH_UNLOAD_SELF) {
+        st.phase = PH_POLL;
+        return 1;
+    }
     if (st.phase == PH_POLL && reply->result == FX_EMPTY) {
         if (st.cfg_dirty && st.cfg && st.cfg_tries < 3u) {
             st.cfg_failed = 0u;
             st.phase = PH_CFG_WR_OPEN;
+        } else if (st.self_unload && st.mode == FX_Z502_GYRO_OFF && !st.service) {
+            st.self_unload = 0u;
+            st.phase = PH_UNLOAD_SELF;
         }
         return 1;
     }

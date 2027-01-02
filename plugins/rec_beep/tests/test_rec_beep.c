@@ -175,6 +175,9 @@ static void answer_request(void) {
                 memcpy(rep.data, &ev, sizeof(ev));
                 rep.bytes = (uint32_t)sizeof(ev);
             }
+        } else if (cmd == MENU_OP(UNLOAD_SELF)) {
+            assert(req->bytes == 0u);
+            rep.result = FX_OK;
         } else {
             assert(0);
         }

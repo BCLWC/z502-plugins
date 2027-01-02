@@ -344,8 +344,19 @@ static void test_picture_and_status(void) {
     show(GRAIN_LEVEL);
     assert(s.done_count == 1u && s.last_refused == 0u && !s.no_apply_fx);
 
-    /* Burst report updates skip_count and status row immediately */
+    /* Preview frame (step=3, e.g. 1620x1080 MPF preview) applies FX without double-counting done_count,
+     * and chains directly from DONE to TAKE. */
+    FxPhotoPicture prev = photo_dim(64u, 35u);
+    prev.step = 3u;
+    offer(prev);
+    pass1_read(2, 8, 4, 64u);
+    pass1_read(34, 1, 4, 64u);
+    apply_fx(FX_PHOTO_FX_GRAIN | FX_PHOTO_FX_MIST, FX_OK);
+    done(1);
+
+    /* Next op after preview DONE is immediately TAKE (no LIST/POLL), and done_count stays 1 */
     offer((FxPhotoPicture){.refused = FX_PHOTO_BURST});
+    assert(s.done_count == 1u);
     show(GRAIN_LEVEL);
     assert(s.skip_count == 1u && s.last_refused == FX_PHOTO_BURST);
     empty_take(); off_now();
@@ -381,6 +392,17 @@ static void test_picture_and_status(void) {
     done(0);
     assert(s.done_count == 0u);
     off_now();
+    /* Explicit OFF triggers FX_Z63_MENU2_UNLOAD_SELF on next idle POLL (0 B RAM);
+     * old Ports returning FX_CAPABILITY/FX_ARGUMENT stay gracefully in POLL. */
+    poll_empty();
+    expect(MENU_H, MENU_OP(FX_Z63_MENU2_UNLOAD_SELF));
+    assert(q->bytes == 0u);
+    r->result = FX_CAPABILITY;
+    poll_empty();
+    /* Booting into default-OFF must NEVER self-unload automatically. */
+    boot_off(0, FX_OK);
+    poll_empty();
+    poll_empty();
 }
 
 static void test_error_paths(void) {

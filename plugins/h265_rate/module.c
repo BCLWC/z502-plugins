@@ -14,7 +14,7 @@ enum Phase {
     OPEN_MENU, REGISTER_ROW, UPDATE_LIST,
     CFG_BIND, CFG_RD_OPEN, CFG_RD_READ, CFG_RD_CLOSE,
     CFG_WR_OPEN, CFG_WRITE, CFG_WR_CLOSE,
-    POLL, OPEN_RATE, READ_RATE, SET_RATE, CLEAR_RATE, CLOSE_RATE
+    POLL, OPEN_RATE, READ_RATE, SET_RATE, CLEAR_RATE, CLOSE_RATE, UNLOAD_SELF
 };
 enum Notice { NORMAL, BUSY, UNAVAILABLE, DEFERRED, FAILED };
 
@@ -39,7 +39,7 @@ static struct {
     uint64_t menu, rate, cfg, cfg_file;
     uint32_t owner, generation, handle, retries, stopping;
     uint32_t selected, requested, revision;
-    uint32_t cfg_loaded, cfg_dirty, cfg_tries, cfg_failed, restoring_boot;
+    uint32_t cfg_loaded, cfg_dirty, cfg_tries, cfg_failed, restoring_boot, self_unload;
 } state;
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t op, const void *data, uint32_t bytes) {
@@ -140,6 +140,8 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case CLOSE_RATE:
         return fx_sdk_platform(&state.client, api, FX_BIND_CLOSE, state.rate, 0u, 0u, 0, 0u);
+    case UNLOAD_SELF:
+        return menu_call(api, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     default:
         return FX_STATE;
     }
@@ -261,8 +263,16 @@ static int consume(const FxServiceReply *reply) {
     if (state.phase >= CFG_BIND && state.phase <= CFG_WR_CLOSE) { consume_cfg(reply); return 1; }
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
+    if (state.phase == UNLOAD_SELF) {
+        state.phase = POLL;
+        return 1;
+    }
     if (state.phase == POLL && reply->result == FX_EMPTY) {
         if (state.cfg_dirty && state.cfg) state.phase = CFG_WR_OPEN;
+        else if (state.self_unload && !state.selected && !state.rate) {
+            state.self_unload = 0u;
+            state.phase = UNLOAD_SELF;
+        }
         return 1;
     }
     if (reply->result != FX_OK && !(state.phase == CLOSE_RATE && reply->result == FX_STALE)) return 0;
@@ -289,6 +299,7 @@ static int consume(const FxServiceReply *reply) {
         if (ev.handle != state.handle || ev.event != 1u || ev.reserved || ev.value >= CHOICES) return 0;
         state.notice = NORMAL;
         state.requested = ev.value;
+        state.self_unload = ev.value ? 0u : 1u;
         if (!ev.value) {
             if (state.rate) state.phase = CLEAR_RATE;
             else {

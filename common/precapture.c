@@ -17,14 +17,14 @@ enum Action {
     ACT_NONE, ACT_OPEN_MENU, ACT_REGISTER,
     ACT_CFG_BIND, ACT_CFG_RD_OPEN, ACT_CFG_RD_READ, ACT_CFG_RD_CLOSE,
     ACT_CFG_WR_OPEN, ACT_CFG_WRITE, ACT_CFG_WR_CLOSE,
-    ACT_POLL, ACT_OPEN_SERVICE, ACT_CLOSE_SERVICE, ACT_STATUS, ACT_SET, ACT_SET_BURST, ACT_UPDATE
+    ACT_POLL, ACT_UNLOAD_SELF, ACT_OPEN_SERVICE, ACT_CLOSE_SERVICE, ACT_STATUS, ACT_SET, ACT_SET_BURST, ACT_UPDATE
 };
 
 enum Phase {
     PH_OPEN_MENU, PH_REGISTER,
     PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE,
-    PH_POLL, PH_OPEN_SERVICE, PH_CLOSE_SERVICE, PH_STATUS, PH_SET, PH_SET_BURST, PH_UPDATE
+    PH_POLL, PH_UNLOAD_SELF, PH_OPEN_SERVICE, PH_CLOSE_SERVICE, PH_STATUS, PH_SET, PH_SET_BURST, PH_UPDATE
 };
 
 enum Command { CMD_NONE, CMD_ON, CMD_OFF, CMD_BURST };
@@ -44,7 +44,7 @@ static struct {
     uint32_t marks, keeps, restores, fills, rejects;
     uint32_t want_burst, selected_row, from_boot;
     uint32_t refresh_due, cfg_dirty, cfg_tries, cfg_failed;
-    uint32_t boot_want_on, boot_want_burst, boot_check_burst;
+    uint32_t boot_want_on, boot_want_burst, boot_check_burst, self_unload;
 } state;
 
 static FxResult menu_call(const FxServiceModule *api, uint32_t command,
@@ -200,10 +200,18 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0u;
 
+    if (action == ACT_UNLOAD_SELF) {
+        state.phase = PH_POLL;
+        return 1;
+    }
+
     if (action == ACT_POLL) {
         if (reply->result == FX_EMPTY) {
             if (state.cfg_dirty && state.cfg) state.phase = PH_CFG_WR_OPEN;
-            else if (time_reached((uint32_t)now, state.refresh_due))
+            else if (state.self_unload && state.known && !state.actual && !state.inflight) {
+                state.self_unload = 0u;
+                state.phase = PH_UNLOAD_SELF;
+            } else if (time_reached((uint32_t)now, state.refresh_due))
                 state.phase = state.service ? PH_STATUS : PH_OPEN_SERVICE;
             return 1;
         }
@@ -216,8 +224,11 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
         clear_boot_wants();
         state.selected_row = event.value;
         if (event.value == PC_ITEM_TOGGLE) {
-            begin_command((state.known && state.actual) ? CMD_OFF : CMD_ON);
+            enum Command cmd = (state.known && state.actual) ? CMD_OFF : CMD_ON;
+            state.self_unload = (cmd == CMD_OFF) ? 1u : 0u;
+            begin_command(cmd);
         } else {
+            state.self_unload = 0u;
             state.want_burst = event.value - PC_ITEM_BURST_STOCK;
             begin_command(CMD_BURST);
         }
@@ -466,6 +477,9 @@ static FxResult submit(const FxServiceModule *api) {
         state.awaiting = ACT_POLL;
         return menu_call(api, FX_Z63_MENU2_EVENT, &handle, sizeof(handle));
     }
+    case PH_UNLOAD_SELF:
+        state.awaiting = ACT_UNLOAD_SELF;
+        return menu_call(api, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     case PH_OPEN_SERVICE:
         state.awaiting = ACT_OPEN_SERVICE;
         return fx_sdk_open(&state.client, api, plugin.service, plugin.version);

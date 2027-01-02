@@ -219,6 +219,16 @@ static void cycle(void) {
 
     refresh_status(&off);
     finish_list_update(0u, u"  RAW预拍: 关", 2u, 1);
+
+    /* Once draining finishes (inflight == 0), explicit Off requests self-unload to 0 B RAM. */
+    expect_poll();
+    response(FX_EMPTY, 0, 0, 0u);
+    step();
+    expect(FX_BIND_CALL, MENU_TOKEN, MENU_OP(UNLOAD_SELF));
+    assert(Q.bytes == 0u);
+    response(FX_OK, 0, 0, 0u);
+    step();
+    expect_poll();
 }
 
 static void readback_wins(void) {

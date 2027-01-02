@@ -7,7 +7,7 @@
 #include "plugin.h"
 
 enum Phase {
-    MENU, REGISTER, POLL, OPEN, APPLY, CLOSE, UPDATE,
+    MENU, REGISTER, POLL, UNLOAD_SELF, OPEN, APPLY, CLOSE, UPDATE,
     CFG_BIND, CFG_RD_OPEN, CFG_RD_READ, CFG_RD_CLOSE,
     CFG_WR_OPEN, CFG_WRITE, CFG_WR_CLOSE
 };
@@ -17,7 +17,7 @@ static struct {
     uint64_t menu, service, sampled, cfg;
     uint32_t owner, generation, row, want, retries, stopping, failed;
     uint64_t cfg_file;
-    uint32_t cfg_dirty, cfg_tries, cfg_failed;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, self_unload;
     Label label;
 } state;
 
@@ -71,6 +71,8 @@ static FxResult submit(const FxServiceModule *api) {
         FxZ63MenuHandle handle = {state.row, 0u};
         return menu_call(api, FX_Z63_MENU2_EVENT, &handle, sizeof(handle));
     }
+    case UNLOAD_SELF:
+        return menu_call(api, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     case OPEN:
         return fx_sdk_open(&state.client, api, plugin.service, plugin.version);
     case APPLY:
@@ -165,10 +167,19 @@ static void restore_done(void) {
 static int consume(const FxServiceReply *reply, uint64_t now) {
     if (reply->result == FX_BUSY && state.retries++ < 3u) return 1;
     state.retries = 0;
+    if (state.phase == UNLOAD_SELF) {
+        state.phase = POLL;
+        return 1;
+    }
     if (state.phase == POLL && reply->result == FX_EMPTY) {
         if (state.cfg_dirty && state.cfg && state.cfg_tries < 3u) {
             state.cfg_failed = 0u;
             state.phase = CFG_WR_OPEN;
+            return 1;
+        }
+        if (state.self_unload && !state.want && !state.service) {
+            state.self_unload = 0u;
+            state.phase = UNLOAD_SELF;
             return 1;
         }
         if (state.service && plugin.refresh_ms && now - state.sampled >= plugin.refresh_ms)
@@ -277,6 +288,7 @@ static int consume(const FxServiceReply *reply, uint64_t now) {
             return 0;
         state.cfg_dirty = state.cfg ? 1u : 0u;
         state.cfg_tries = 0u;
+        state.self_unload = event.value ? 0u : 1u;
 #ifdef Z502_LIST_MENU
         if (event.value && state.service && event.value != state.want) {
             state.want = event.value;

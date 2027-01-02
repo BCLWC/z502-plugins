@@ -60,7 +60,8 @@ enum Phase {
     PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN,
     PH_CFG_WRITE,
-    PH_CFG_WR_CLOSE
+    PH_CFG_WR_CLOSE,
+    PH_UNLOAD_SELF
 };
 
 enum WavState { WS_RIFF = 0u, WS_CHUNK, WS_FMT, WS_SKIP, WS_DATA, WS_DONE, WS_FAIL };
@@ -93,7 +94,7 @@ static struct {
     uint32_t want_preview, preview_kind, next_preview_kind;
     uint32_t failed;
     uint64_t cfg_file;
-    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring;
+    uint32_t cfg_dirty, cfg_tries, cfg_failed, restoring, self_unload;
     uint64_t wav_file;
     uint32_t wav_slot, wav_try, wav_loading, wav_stream_open, wav_stream_fail;
     uint32_t pcm_len, pcm_sending;
@@ -494,6 +495,8 @@ static FxResult submit(const FxServiceModule *api) {
         req.handle = st.cfg_file;
         return cfg_call(api, FX_FILE_CLOSE, &req, sizeof(req));
     }
+    case PH_UNLOAD_SELF:
+        return menu_call(api, FX_Z63_MENU2_UNLOAD_SELF, 0, 0u);
     }
     return FX_STATE;
 }
@@ -551,6 +554,7 @@ static int handle_menu_event(const FxServiceReply *reply) {
         st.want_mode = FX_Z502_REC_BEEP_OFF;
         st.cfg_dirty = st.cfg ? 1u : 0u;
         st.cfg_tries = 0u;
+        st.self_unload = 1u;
         if (!st.service) {
             st.mode = FX_Z502_REC_BEEP_OFF;
             st.phase = PH_UPDATE;
@@ -559,6 +563,7 @@ static int handle_menu_event(const FxServiceReply *reply) {
         }
         return 1;
     }
+    st.self_unload = 0u;
     if (ev.value <= RB_ITEM_STOP_ONLY) {
         st.want_mode = ev.value;
         st.cfg_dirty = st.cfg ? 1u : 0u;
@@ -753,10 +758,17 @@ static int consume(const FxServiceReply *reply) {
     if (reply->result == FX_BUSY && st.retries++ < 20u) return 1;
     st.retries = 0u;
     if (consume_cfg_or_wav(reply)) return 1;
+    if (st.phase == PH_UNLOAD_SELF) {
+        st.phase = PH_POLL;
+        return 1;
+    }
     if (st.phase == PH_POLL && reply->result == FX_EMPTY) {
         if (st.cfg_dirty && st.cfg && st.cfg_tries < 3u) {
             st.cfg_failed = 0u;
             st.phase = PH_CFG_WR_OPEN;
+        } else if (st.self_unload && st.mode == FX_Z502_REC_BEEP_OFF && !st.service) {
+            st.self_unload = 0u;
+            st.phase = PH_UNLOAD_SELF;
         }
         return 1;
     }

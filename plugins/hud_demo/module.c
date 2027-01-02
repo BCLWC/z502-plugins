@@ -8,14 +8,14 @@
 #define HUD_CFG_NAME "HUDDEMO.CFG"
 
 enum Phase {
-    MENU, REGISTER, POLL, OPEN, VIEW, DRAW, HIDE, CLOSE, UPDATE,
+    MENU, REGISTER, POLL, UNLOAD_SELF, OPEN, VIEW, DRAW, HIDE, CLOSE, UPDATE,
     CFG_BIND, CFG_RD_OPEN, CFG_RD_READ, CFG_RD_CLOSE,
     CFG_WR_OPEN, CFG_WRITE, CFG_WR_CLOSE
 };
 static FxSdkClient client;
 static enum Phase phase;
 static uint64_t menu, scene, cfg;
-static uint32_t row, owner, generation, stopping, retries, painted, want_on;
+static uint32_t row, owner, generation, stopping, retries, painted, want_on, self_unload;
 static uint64_t cfg_file;
 static uint32_t cfg_dirty, cfg_tries, cfg_failed;
 static volatile FxSceneView view; /* Last complete reply for debugger inspection. */
@@ -143,10 +143,19 @@ static int consume(const FxServiceReply *r)
         phase = POLL;
         return 1;
     }
+    if (phase == UNLOAD_SELF) {
+        phase = POLL;
+        return 1;
+    }
     if (phase == POLL && r->result == FX_EMPTY) {
         if (cfg_dirty && cfg && cfg_tries < 3u) {
             cfg_failed = 0;
             phase = CFG_WR_OPEN;
+            return 1;
+        }
+        if (self_unload && !want_on && !scene) {
+            self_unload = 0;
+            phase = UNLOAD_SELF;
             return 1;
         }
         phase = scene ? VIEW : POLL;
@@ -176,6 +185,7 @@ static int consume(const FxServiceReply *r)
         copy_bytes(&event, r->data, sizeof event);
         if (event.handle != row || event.reserved || event.event != 1 || event.value > 1) return 0;
         want_on = event.value ? 1u : 0u;
+        self_unload = event.value ? 0u : 1u;
         mark_dirty();
         if (event.value) phase = scene ? UPDATE : OPEN;
         else phase = scene ? HIDE : UPDATE;
@@ -214,6 +224,8 @@ static FxResult send_request(const FxServiceModule *api)
         FxZ63MenuHandle handle = {row, 0};
         return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_EVENT, 0, &handle, sizeof handle);
     }
+    case UNLOAD_SELF:
+        return fx_sdk_platform(&client, api, FX_BIND_CALL, menu, version | FX_Z63_MENU2_UNLOAD_SELF, 0, 0, 0);
     case UPDATE: {
         FxZ63Menu2Update update = {.handle = row, .visible = 1, .enabled = 1, .value = want_on,
                                    .options = {u"关闭", u"开启"}};

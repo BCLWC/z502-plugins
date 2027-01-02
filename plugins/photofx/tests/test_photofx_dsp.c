@@ -275,6 +275,18 @@ static void bounds(void)
     assert(state.width == 960u && state.cell_shift == 4u &&
            state.gw <= PFX_MAX_GW && state.gh <= PFX_MAX_GH && !pfx_is_noop(&state));
 
+    /* 1620x1080 playback preview uses 8x8 mist grid (matching full-res halo scale) and reuses cached hi-res grain tile */
+    pfx_begin_photo(&state, 5568u, 3712u, 0u, 10u,
+                    (PfxSettings){.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM, .mist = PFX_MIST_BLACK_STRONG},
+                    (PfxDateTime){0}, &scratch, 0);
+    uint32_t hi_key = state.grain_baked_key;
+    assert(state.cell_shift == 4u && (hi_key >> 16) == 1u);
+    pfx_begin_photo(&state, 1620u, 1080u, 0u, 11u,
+                    (PfxSettings){.grain_level = PFX_GRAIN_L4, .grain_size = PFX_GRAIN_MEDIUM, .mist = PFX_MIST_BLACK_STRONG},
+                    (PfxDateTime){0}, 0, 1);
+    assert(state.width == 1620u && state.cell_shift == 3u && state.gw == 203u && state.gh == 135u &&
+           state.grain_baked_key == hi_key);
+
     /* Date-only with invalid RTC reports pfx_is_noop() == 1 */
     pfx_begin_ex(&state, 320u, 240u, 0u, 1u, (PfxSettings){.date = PFX_DATE_YYMMDD},
                  (PfxDateTime){.valid = 0}, &scratch);

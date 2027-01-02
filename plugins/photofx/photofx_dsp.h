@@ -340,7 +340,7 @@ static inline void pfx_fg_store_s8(const int16_t *src, int8_t *dst)
     }
 }
 
-static inline int pfx_fg_ensure_tile(PfxDsp *s, PfxGrainBakeScratch *bs)
+static inline int pfx_fg_ensure_tile_ex(PfxDsp *s, PfxGrainBakeScratch *bs, int reuse_cached)
 {
     static const uint8_t k_full_weights_q4[6] = { 2u, 3u, 7u, 11u, 16u, 16u };
     static const uint8_t k_full_blur_sizes[3] = { 3u, 5u, 9u };
@@ -361,7 +361,9 @@ static inline int pfx_fg_ensure_tile(PfxDsp *s, PfxGrainBakeScratch *bs)
     s->grain_ox = h & (PFX_FG_TILE_W - 1u);
     s->grain_oy = (h >> 16) & (PFX_FG_TILE_H - 1u);
 
-    if (s->grain_baked_magic == PFX_FG_BAKED_MAGIC && s->grain_baked_key == key)
+    if (s->grain_baked_magic == PFX_FG_BAKED_MAGIC &&
+        (s->grain_baked_key == key ||
+         (reuse_cached && (s->grain_baked_key & 0xffffu) == (key & 0xffffu))))
         return 1;
     if (!bs) return 0;
 
@@ -439,6 +441,11 @@ static inline int pfx_fg_ensure_tile(PfxDsp *s, PfxGrainBakeScratch *bs)
     s->grain_baked_magic = PFX_FG_BAKED_MAGIC;
     s->grain_baked_key = key;
     return 1;
+}
+
+static inline int pfx_fg_ensure_tile(PfxDsp *s, PfxGrainBakeScratch *bs)
+{
+    return pfx_fg_ensure_tile_ex(s, bs, 0);
 }
 
 static inline uint8_t pfx_grain_pixel_zf(uint32_t yv, int32_t g)
@@ -762,10 +769,11 @@ static inline int pfx_is_noop(const PfxDsp *s)
     return (!s->grain_level && !s->mist && !s->stamp_on) ? 1 : 0;
 }
 
-static inline void pfx_begin_ex(PfxDsp *s, uint32_t width, uint32_t height,
-                                uint32_t posture, uint32_t seed,
-                                PfxSettings fx, PfxDateTime dt,
-                                PfxGrainBakeScratch *bake_scratch)
+static inline void pfx_begin_photo(PfxDsp *s, uint32_t width, uint32_t height,
+                                   uint32_t posture, uint32_t seed,
+                                   PfxSettings fx, PfxDateTime dt,
+                                   PfxGrainBakeScratch *bake_scratch,
+                                   int is_preview)
 {
     if (!s) return;
     s->width = 0u;
@@ -786,10 +794,10 @@ static inline void pfx_begin_ex(PfxDsp *s, uint32_t width, uint32_t height,
     s->stamp_on = 0u;
     s->date_ready = 0u;
 
-    /* 16x16 cell grid when max(w, h) >= 1024 (8x8 for >= 320, 4x4 for tiny test images).
-     * Sample the vertical midpoint row of each cell (1 row/cell -> only 8 Pass-1 READs for 5568x3712!). */
+    /* 16x16 cell grid when max(w, h) > 2104 (8x8 for 320..2104 so 1620x1080 preview halo
+     * matches 5568x3712 relative radius while keeping gh <= PFX_MAX_GH=263; 4x4 for tiny). */
     uint32_t max_dim = width > height ? width : height;
-    s->cell_shift = (max_dim >= 1024u) ? 4u : ((max_dim >= 320u) ? 3u : 2u);
+    s->cell_shift = (max_dim > 2104u) ? 4u : ((max_dim >= 320u) ? 3u : 2u);
     uint32_t cell = 1u << s->cell_shift;
     s->pass1_step = cell;
     s->pass1_offset = (cell >> 1) < height ? (cell >> 1) : 0u;
@@ -824,13 +832,21 @@ static inline void pfx_begin_ex(PfxDsp *s, uint32_t width, uint32_t height,
         s->mist_alpha = 0u;
     }
 
-    if (s->grain_level && !pfx_fg_ensure_tile(s, bake_scratch)) {
+    if (s->grain_level && !pfx_fg_ensure_tile_ex(s, bake_scratch, is_preview)) {
         s->width = 0u;
         return;
     }
 
     /* Build date stamp immediately when no Pass 1 (u.wide) is needed */
     if (!s->mist && s->date) pfx_build_date_stamp(s);
+}
+
+static inline void pfx_begin_ex(PfxDsp *s, uint32_t width, uint32_t height,
+                                uint32_t posture, uint32_t seed,
+                                PfxSettings fx, PfxDateTime dt,
+                                PfxGrainBakeScratch *bake_scratch)
+{
+    pfx_begin_photo(s, width, height, posture, seed, fx, dt, bake_scratch, 0);
 }
 
 static inline void pfx_begin(PfxDsp *s, uint32_t width, uint32_t height,
