@@ -25,10 +25,12 @@ static char g_apply_target[AF_MODELS_NAME_BYTES];
  * and turning the master switch off ends the service behind it. */
 static uint32_t g_master = 1u, g_svc_leased = 0u, g_svc_bound = 0u;
 static uint32_t g_svc_opens = 0u, g_svc_closes = 0u, g_not_ready = 0u;
-static uint32_t g_selected[AF_MODELS_SLOTS];
-static FxZ63Menu2ListChunk g_last_chunk[AF_MODELS_SLOTS];
+static uint32_t g_selected[AFM_TOTAL_ROWS];
+static FxZ63Menu2ListChunk g_last_chunk[AFM_TOTAL_ROWS];
 static uint32_t g_mock_skipped = 0u;
 static uint64_t g_time = 0u;
+static AfModelsSensStatus g_sens_status = { 0u, 0u, AF_MODELS_SENS_ST_ACTIVE, 0u };
+static uint32_t g_sens_set_calls = 0u, g_sens_unsupported = 0u;
 
 static void set_master(uint32_t on) {
     g_master = on;
@@ -39,6 +41,9 @@ static void set_master(uint32_t on) {
         g_svc_status.state[s] = AF_MODELS_STOCK;
         g_svc_status.effective_name[s][0] = '\0';
     }
+    g_sens_status.requested = AF_MODELS_SENS_STOCK;
+    g_sens_status.applied = AF_MODELS_SENS_STOCK;
+    g_sens_status.state = AF_MODELS_SENS_ST_ACTIVE;
 }
 
 typedef struct { uint32_t handle, value; } MockEv;
@@ -90,7 +95,7 @@ static void handle_request(void) {
                 FxZ63Menu2ListChunk chunk;
                 assert(q->bytes == sizeof(chunk));
                 memcpy(&chunk, q->data, sizeof(chunk));
-                assert(chunk.handle >= 10u && chunk.handle < 10u + AF_MODELS_SLOTS);
+                assert(chunk.handle >= 10u && chunk.handle < 10u + AFM_TOTAL_ROWS);
                 g_selected[chunk.handle - 10u] = chunk.selected;
                 g_last_chunk[chunk.handle - 10u] = chunk;
                 g_list_updates++; a->result = FX_OK; return;
@@ -201,6 +206,25 @@ static void handle_request(void) {
                 memcpy(a->data, &g_svc_status, sizeof(g_svc_status));
                 a->bytes = sizeof(g_svc_status); a->result = FX_OK; return;
             }
+            if (op == AF_MODELS_SENS_GET) {
+                if (g_sens_unsupported) { a->result = FX_ARGUMENT; return; }
+                memcpy(a->data, &g_sens_status, sizeof(g_sens_status));
+                a->bytes = sizeof(g_sens_status); a->result = FX_OK; return;
+            }
+            if (op == AF_MODELS_SENS_SET) {
+                if (g_sens_unsupported) { a->result = FX_ARGUMENT; return; }
+                AfModelsSensRequest req;
+                assert(q->bytes == sizeof(req));
+                memcpy(&req, q->data, sizeof(req));
+                if (req.level >= AF_MODELS_SENS_COUNT) { a->result = FX_ARGUMENT; return; }
+                g_sens_set_calls++;
+                g_sens_status.requested = req.level;
+                g_sens_status.applied = req.level;
+                g_sens_status.state = AF_MODELS_SENS_ST_ACTIVE;
+                g_sens_status.syncs++;
+                memcpy(a->data, &g_sens_status, sizeof(g_sens_status));
+                a->bytes = sizeof(g_sens_status); a->result = FX_OK; return;
+            }
         }
     }
     a->result = FX_ARGUMENT;
@@ -233,13 +257,15 @@ static void reboot(void) {
     memset(&g_ex, 0, sizeof(g_ex));
     memset(&g_svc_status, 0, sizeof(g_svc_status));
     for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) g_svc_status.state[s] = AF_MODELS_STOCK;
+    g_sens_status = (AfModelsSensStatus){ 0u, 0u, AF_MODELS_SENS_ST_ACTIVE, 0u };
     g_next_row = 10u;
     g_time = 0u;
 }
 
 static void expect_saved(const char *bird, const char *animal) {
     char names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
-    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, names));
+    uint32_t sens = 99u;
+    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, names, &sens));
     assert(strcmp(names[0], bird) == 0 && strcmp(names[1], animal) == 0);
 }
 
@@ -358,61 +384,104 @@ static void test_error_and_skip_labels(void) {
     g_mock_skipped = 0u;
 }
 
+static void test_sensitivity_lifecycle(void) {
+    /* 1. v1 CFG backward compatibility */
+    AfmCfgRecord v1;
+    memset(&v1, 0, sizeof(v1));
+    v1.magic = AFM_CFG_MAGIC;
+    v1.version = AFM_CFG_VERSION_V1;
+    strcpy(v1.names[0], "BIRD_V4.BIN");
+    v1.crc32 = z502_cfg_crc32((const uint8_t *)&v1, 8u + AF_MODELS_SLOTS * AF_MODELS_NAME_BYTES);
+    char names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
+    uint32_t sens = 99u;
+    assert(afm_cfg_decode(&v1, sizeof(v1), names, &sens) && sens == AF_MODELS_SENS_STOCK &&
+           strcmp(names[0], "BIRD_V4.BIN") == 0);
+
+    /* 2. User selects High sensitivity -> applied & persisted in AFMODEL.CFG v2 */
+    const uint32_t writes0 = g_cfg_writes;
+    push_ev(st.handles[AFM_SENS_ROW], AF_MODELS_SENS_HIGH);
+    pump(40u, FX_EVENT_TICK);
+    assert(g_sens_status.requested == AF_MODELS_SENS_HIGH && g_selected[AFM_SENS_ROW] == AF_MODELS_SENS_HIGH);
+    assert(g_cfg_writes == writes0 + 1u);
+    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, names, &sens) && sens == AF_MODELS_SENS_HIGH);
+
+    /* 3. Cold reboot restores saved High sensitivity without rewriting CFG */
+    const uint32_t writes1 = g_cfg_writes;
+    const uint32_t sets1 = g_sens_set_calls;
+    reboot();
+    pump(60u, FX_EVENT_INIT);
+    assert(g_sens_set_calls == sets1 + 1u && g_sens_status.requested == AF_MODELS_SENS_HIGH);
+    assert(g_selected[AFM_SENS_ROW] == AF_MODELS_SENS_HIGH && g_cfg_writes == writes1);
+
+    /* 4. Older Port without SENS_GET/SET degrades cleanly */
+    g_sens_unsupported = 1u;
+    reboot();
+    pump(60u, FX_EVENT_INIT);
+    assert(st.sens_unsupported == 1u && u16_contains(g_last_chunk[AFM_SENS_ROW].labels[0], u"不支持"));
+    g_sens_unsupported = 0u;
+}
+
 int main(void) {
     /* Seed AFMODEL.CFG with saved Bird model to verify cold-boot restore */
     char init_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
     memset(init_names, 0, sizeof(init_names));
     strcpy(init_names[0], "BIRD_V4.BIN");
     AfmCfgRecord rec;
-    afm_cfg_encode(&rec, init_names);
+    afm_cfg_encode(&rec, init_names, AF_MODELS_SENS_STOCK);
     memcpy(g_cfg_disk, &rec, sizeof(rec));
     g_cfg_disk_len = sizeof(rec);
-    /* Verify corruption rejection */
+    /* Verify corruption rejection (both payload & sensitivity field) */
     uint8_t bad[sizeof(AfmCfgRecord)];
     memcpy(bad, &rec, sizeof(rec));
     bad[20] ^= 0x40u;
     char tmp[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
-    assert(!afm_cfg_decode(bad, sizeof(bad), tmp));
-    assert(afm_cfg_decode(&rec, sizeof(rec), tmp) && strcmp(tmp[0], "BIRD_V4.BIN") == 0);
+    uint32_t tmp_sens = 99u;
+    assert(!afm_cfg_decode(bad, sizeof(bad), tmp, &tmp_sens));
+    memcpy(bad, &rec, sizeof(rec));
+    bad[sizeof(rec) - 4u] = 1u; /* flip sensitivity byte without updating CRC */
+    assert(!afm_cfg_decode(bad, sizeof(bad), tmp, &tmp_sens));
+    assert(afm_cfg_decode(&rec, sizeof(rec), tmp, &tmp_sens) &&
+           strcmp(tmp[0], "BIRD_V4.BIN") == 0 && tmp_sens == AF_MODELS_SENS_STOCK);
 
     for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) g_svc_status.state[s] = AF_MODELS_STOCK;
 
     /* 1. Boot -> scan -> list -> boot-restore BIRD_V4.BIN */
-    pump(40u, FX_EVENT_INIT);
+    pump(60u, FX_EVENT_INIT);
     assert(g_scan_calls == 1u && g_apply_calls == 1u);
     assert(strcmp(g_svc_status.effective_name[0], "BIRD_V4.BIN") == 0);
     assert(g_cfg_writes == 0u); /* boot restore does not rewrite unchanged cfg */
 
     /* 2. User selects Animal model (index 1 on handle[1]=11) -> applied + saved to AFMODEL.CFG */
     push_ev(st.handles[1], 1u);
-    pump(30u, FX_EVENT_TICK);
+    pump(40u, FX_EVENT_TICK);
     assert(strcmp(g_svc_status.effective_name[1], "ANIMAL_OPT.BIN") == 0);
     assert(g_cfg_writes == 1u);
-    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, tmp));
+    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, tmp, &tmp_sens));
     assert(strcmp(tmp[0], "BIRD_V4.BIN") == 0 && strcmp(tmp[1], "ANIMAL_OPT.BIN") == 0);
 
     /* 3. User drops BIRD_V5.BIN on card & clicks Refresh (index 1 + slot_count[0] = 2 on handle[0]) */
     g_extra_bird_added = 1u;
     push_ev(st.handles[0], 1u + st.slot_count[0]);
-    pump(30u, FX_EVENT_TICK);
+    pump(40u, FX_EVENT_TICK);
     assert(g_scan_calls == 2u && st.slot_count[0] == 2u);
     assert(strcmp(st.slot_files[0][1], "BIRD_V5.BIN") == 0);
 
     /* 4. User restores Bird to Stock (index 0 on handle[0]) -> Animal untouched, AFMODEL.CFG updated */
     push_ev(st.handles[0], 0u);
-    pump(30u, FX_EVENT_TICK);
+    pump(40u, FX_EVENT_TICK);
     assert(g_svc_status.effective_name[0][0] == '\0');
     assert(strcmp(g_svc_status.effective_name[1], "ANIMAL_OPT.BIN") == 0);
     assert(g_cfg_writes == 2u);
-    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, tmp));
+    assert(afm_cfg_decode(g_cfg_disk, g_cfg_disk_len, tmp, &tmp_sens));
     assert(tmp[0][0] == '\0' && strcmp(tmp[1], "ANIMAL_OPT.BIN") == 0);
 
-    /* 5. Lost service, camera reload, late start */
+    /* 5. Lost service, camera reload, late start, AI sensitivity */
     test_master_switch();
     test_camera_reload();
     test_boot_master_off();
     test_boot_not_ready();
     test_error_and_skip_labels();
+    test_sensitivity_lifecycle();
 
     /* 6. Clean stop */
     pump(10u, FX_EVENT_STOP);

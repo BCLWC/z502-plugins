@@ -15,7 +15,8 @@ Nikon Z50II (C 1.03) Slot 19 (`camera.af.models` v2) 卡内动态热更新对焦
 ## 功能与使用
 
 1. 将兼容 EXPEED 7 的 `Z8M1`（`.BIN`）或裸 `PCNNP` drop-in 优化模型文件放入 SD 卡的 `FENESTRA/AI_MODELS/`（兼容 `AI_MODELS/`）目录。
-2. 在相机中进入 **Fenestra → 对焦**，可见 5 个独立主体槽位菜单：
+2. 在相机中进入 **Fenestra → 对焦**，可见 **AI 识别灵敏度** 与 5 个独立主体槽位菜单：
+   - **AI 识别灵敏度** / AF Sensitivity（EXPEED 7 CEVA-XM6 后处理置信度阈值：`标准 / Stock`、`高敏 / High`、`精准 / Strict`，断电/关闭总开关自动回退原厂）
    - **鸟类模型 (744)** / Bird model (744)
    - **动物模型 (740)** / Animal model (740)
    - **飞机模型 (754)** / Airplane model (754)
@@ -34,4 +35,5 @@ Nikon Z50II (C 1.03) Slot 19 (`camera.af.models` v2) 卡内动态热更新对焦
 
 ## 更新日志
 
+- `0.3.0`：新增 **AI 识别灵敏度**（`标准 / 高敏 / 精准`），通过 XM6 MMU 校验同步调整 `.data.external` 与 `.data.external.clone` 后处理阈值，支持 `AFMODEL.CFG` v2 持久化并向下兼容 v1 配置与旧版 Port。
 - `0.2.0`：接入 `camera.af.models` v2 卡内动态扫描、5 槽独立热更新（支持 `Z8M1` 与裸 `PCNNP`）与 `AFMODEL.CFG` 持久化。

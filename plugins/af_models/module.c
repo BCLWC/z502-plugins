@@ -10,6 +10,8 @@
 #include "afm_cfg.h"
 
 #define AFM_MAX_PER_SLOT 10u /* 1 Stock + 10 models + 1 Refresh = 12 == FX_Z63_MENU2_LIST_CHUNK */
+#define AFM_SENS_ROW AF_MODELS_SLOTS
+#define AFM_TOTAL_ROWS (AF_MODELS_SLOTS + 1u)
 _Static_assert(1u + AFM_MAX_PER_SLOT + 1u == FX_Z63_MENU2_LIST_CHUNK, "fits single list chunk");
 /* How often an idle plugin reads the service again: the camera may reload the stock models by itself,
  * and the Fenestra master switch ends the binding. */
@@ -20,7 +22,7 @@ enum Phase {
     PH_CFG_BIND, PH_CFG_RD_OPEN, PH_CFG_RD_READ, PH_CFG_RD_CLOSE,
     PH_CFG_WR_OPEN, PH_CFG_WRITE, PH_CFG_WR_CLOSE,
     PH_OPEN_SVC, PH_CLOSE_SVC, PH_SCAN, PH_LIST_SLOT, PH_LIST_SLOT2, PH_UPDATE_LIST,
-    PH_APPLY, PH_STATUS, PH_POLL
+    PH_APPLY, PH_STATUS, PH_SENS_SET, PH_SENS_GET, PH_POLL
 };
 
 static const struct {
@@ -30,7 +32,7 @@ static const struct {
     uint16_t title_en[FX_Z63_MENU2_TEXT_UTF16];
     uint16_t help_zh[FX_Z63_MENU2_HELP_UTF16];
     uint16_t help_en[FX_Z63_MENU2_HELP_UTF16];
-} k_rows[AF_MODELS_SLOTS] = {
+} k_rows[AFM_TOTAL_ROWS] = {
     { "z502_afm_bird", 10, u"鸟类模型 (744)", u"Bird model (744)",
       u"热切换卡内鸟类模型，选内置恢复默认", u"Hot-swap Bird Z8M1/PCNNP model from card" },
     { "z502_afm_animal", 11, u"动物模型 (740)", u"Animal model (740)",
@@ -41,6 +43,9 @@ static const struct {
       u"热切换卡内人物模型，选内置恢复默认", u"Hot-swap People Z8M1/PCNNP model from card" },
     { "z502_afm_veh", 14, u"交通工具模型 (750)", u"Vehicle model (750)",
       u"热切换卡内交通模型，选内置恢复默认", u"Hot-swap Vehicle Z8M1/PCNNP model from card" },
+    { "z502_afm_sens", 9, u"AI 识别灵敏度", u"AF Sensitivity",
+      u"调整AI主体识别灵敏度，高敏易锁远小目标，精准减少误锁",
+      u"Adjust AI subject detection threshold" },
 };
 
 static struct {
@@ -48,12 +53,15 @@ static struct {
     enum Phase phase;
     uint64_t menu, svc, cfg, cfg_file;
     uint32_t owner, generation, retries, stopping;
-    uint32_t handles[AF_MODELS_SLOTS];
+    uint32_t handles[AFM_TOTAL_ROWS];
     uint32_t reg_idx, list_slot, update_slot, poll_slot;
     uint32_t slot_count[AF_MODELS_SLOTS];
     char slot_files[AF_MODELS_SLOTS][AFM_MAX_PER_SLOT][AF_MODELS_NAME_BYTES];
     AfModelsStatus status;
     uint32_t status_valid;
+    AfModelsSensStatus sens_status;
+    uint32_t sens_status_valid, sens_unsupported;
+    uint32_t saved_sens, sens_req, sens_boot_pending, sens_apply_active, sens_from_boot, sens_apply_again;
     uint32_t apply_slot, apply_force, apply_active, apply_from_boot;
     char apply_name[AF_MODELS_NAME_BYTES];
     char saved_names[AF_MODELS_SLOTS][AF_MODELS_NAME_BYTES];
@@ -145,7 +153,37 @@ static uint32_t selected_index(uint32_t slot) {
     return 0u;
 }
 
+static FxResult submit_update_sens(const FxServiceModule *api) {
+    static const uint16_t *const k_names[AF_MODELS_SENS_COUNT] = {
+        u"标准 / Stock", u"高敏 / High", u"精准 / Strict"
+    };
+    const uint32_t sel = (!st.sens_unsupported && st.sens_status_valid &&
+                          st.sens_status.requested < AF_MODELS_SENS_COUNT)
+                             ? st.sens_status.requested : AF_MODELS_SENS_STOCK;
+    FxZ63Menu2ListChunk chunk;
+    z502_cfg_zero(&chunk, sizeof(chunk));
+    chunk.handle = st.handles[AFM_SENS_ROW];
+    chunk.total = AF_MODELS_SENS_COUNT;
+    chunk.count = AF_MODELS_SENS_COUNT;
+    chunk.selected = sel;
+    for (uint32_t i = 0u; i < AF_MODELS_SENS_COUNT; ++i) {
+        uint32_t p = append_u16(chunk.labels[i], FX_Z63_MENU2_LIST_LABEL_UTF16, 0u,
+                                i == sel ? u"* " : u"  ");
+        p = append_u16(chunk.labels[i], FX_Z63_MENU2_LIST_LABEL_UTF16, p, k_names[i]);
+        if (i == sel) {
+            if (st.sens_unsupported)
+                (void)append_u16(chunk.labels[i], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u" (不支持)");
+            else if (st.sens_status_valid && st.sens_status.state == AF_MODELS_SENS_ST_PENDING)
+                (void)append_u16(chunk.labels[i], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u" (待XM6)");
+            else if (st.sens_status_valid && st.sens_status.state == AF_MODELS_SENS_ST_ERROR)
+                (void)append_u16(chunk.labels[i], FX_Z63_MENU2_LIST_LABEL_UTF16, p, u" (校验错)");
+        }
+    }
+    return menu_call(api, FX_Z63_MENU2_LIST_SET, &chunk, sizeof(chunk));
+}
+
 static FxResult submit_update_list(const FxServiceModule *api, uint32_t slot) {
+    if (slot == AFM_SENS_ROW) return submit_update_sens(api);
     const uint32_t n = st.slot_count[slot];
     const uint32_t sel = selected_index(slot);
     const uint32_t sstate = st.status_valid ? st.status.state[slot] : AF_MODELS_UNKNOWN;
@@ -187,7 +225,7 @@ static FxResult submit_update_list(const FxServiceModule *api, uint32_t slot) {
 }
 
 static int pick_next_dirty_list(void) {
-    for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s) {
+    for (uint32_t s = 0u; s < AFM_TOTAL_ROWS; ++s) {
         if ((st.list_dirty_mask >> s) & 1u) { st.update_slot = s; return 1; }
     }
     return 0;
@@ -214,7 +252,15 @@ static void advance_idle(void) {
     if (pick_next_dirty_list()) { st.phase = PH_UPDATE_LIST; return; }
     if (st.poll_status_needed && st.svc) { st.phase = PH_STATUS; return; }
     if (st.cfg_dirty && st.cfg) { st.phase = PH_CFG_WR_OPEN; return; }
-    if (st.svc && !st.scanned && !st.apply_active) { st.phase = PH_SCAN; return; }
+    if (st.svc && !st.scanned && !st.apply_active && !st.sens_apply_active) { st.phase = PH_SCAN; return; }
+    if (st.svc && !st.sens_unsupported && st.sens_boot_pending && !st.sens_apply_active) {
+        st.sens_boot_pending = 0u;
+        st.sens_req = st.saved_sens;
+        st.sens_from_boot = 1u;
+        st.sens_apply_active = 1u;
+        st.phase = PH_SENS_SET;
+        return;
+    }
     if (pick_next_boot_restore()) return;
     if (st.now >= st.refresh_due) { st.phase = st.svc ? PH_STATUS : PH_OPEN_SVC; return; }
     st.phase = PH_POLL;
@@ -231,9 +277,17 @@ static int service_lost(const FxServiceReply *r) {
         st.apply_active = 0u;
     }
     st.apply_again = st.apply_active; /* a menu choice is sent once more on the new handle */
+    if (st.phase == PH_SENS_SET && st.sens_from_boot) {
+        st.sens_boot_pending = 1u;
+        st.sens_apply_active = 0u;
+    } else if (st.phase != PH_SENS_SET || st.sens_apply_again) {
+        st.sens_apply_active = 0u;
+    }
+    st.sens_apply_again = st.sens_apply_active;
     st.poll_status_needed = 0u;
     st.status_valid = 0u;
-    st.list_dirty_mask = (1u << AF_MODELS_SLOTS) - 1u;
+    st.sens_status_valid = 0u;
+    st.list_dirty_mask = (1u << AFM_TOTAL_ROWS) - 1u;
     st.phase = PH_CLOSE_SVC;
     return 1;
 }
@@ -260,7 +314,7 @@ static FxResult submit_cfg(const FxServiceModule *api) {
         z502_cfg_zero(&w, sizeof(w));
         w.req.handle = st.cfg_file;
         w.req.bytes = sizeof(AfmCfgRecord);
-        afm_cfg_encode(&w.rec, st.saved_names);
+        afm_cfg_encode(&w.rec, st.saved_names, st.saved_sens);
         return cfg_call(api, FX_FILE_WRITE, &w, sizeof(w));
     }
     FxFileRequest req;
@@ -317,6 +371,12 @@ static FxResult submit(const FxServiceModule *api) {
     }
     case PH_STATUS:
         return svc_call(api, AF_MODELS_STATUS, 0, 0u);
+    case PH_SENS_SET: {
+        AfModelsSensRequest req = { .level = st.sens_req };
+        return svc_call(api, AF_MODELS_SENS_SET, &req, sizeof(req));
+    }
+    case PH_SENS_GET:
+        return svc_call(api, AF_MODELS_SENS_GET, 0, 0u);
     case PH_POLL: {
         FxZ63MenuHandle h = { st.handles[st.poll_slot], 0u };
         return menu_call(api, FX_Z63_MENU2_EVENT, &h, sizeof(h));
@@ -342,9 +402,10 @@ static void consume_cfg(const FxServiceReply *r) {
             st.phase = PH_OPEN_SVC;
         }
     } else if (st.phase == PH_CFG_RD_READ) {
-        if (r->result == FX_OK && afm_cfg_decode(r->data, r->bytes, st.saved_names)) {
+        if (r->result == FX_OK && afm_cfg_decode(r->data, r->bytes, st.saved_names, &st.saved_sens)) {
             for (uint32_t s = 0u; s < AF_MODELS_SLOTS; ++s)
                 if (st.saved_names[s][0]) st.boot_restore_mask |= 1u << s;
+            if (st.saved_sens != AF_MODELS_SENS_STOCK) st.sens_boot_pending = 1u;
         }
         st.phase = PH_CFG_RD_CLOSE;
     } else if (st.phase == PH_CFG_RD_CLOSE) {
@@ -408,6 +469,38 @@ static void consume_status(const FxServiceReply *r) {
         st.poll_status_needed = 0u;
         st.apply_active = 0u;
     }
+    if (st.svc && !st.sens_unsupported && !st.poll_status_needed) { st.phase = PH_SENS_GET; return; }
+    advance_idle();
+}
+
+static void consume_sens(const FxServiceReply *r, int is_set) {
+    if (is_set) st.sens_apply_again = 0u;
+    if (r->result == FX_ARGUMENT || r->result == FX_CAPABILITY) {
+        if (!st.sens_unsupported) {
+            st.sens_unsupported = 1u;
+            st.list_dirty_mask |= 1u << AFM_SENS_ROW;
+        }
+        if (is_set) st.sens_apply_active = 0u;
+        advance_idle();
+        return;
+    }
+    if (r->result == FX_OK && r->bytes == sizeof(AfModelsSensStatus)) {
+        const AfModelsSensStatus old = st.sens_status;
+        const uint32_t had = st.sens_status_valid;
+        __builtin_memcpy(&st.sens_status, r->data, sizeof(st.sens_status));
+        st.sens_status_valid = 1u;
+        if (!had || old.requested != st.sens_status.requested ||
+            old.applied != st.sens_status.applied || old.state != st.sens_status.state)
+            st.list_dirty_mask |= 1u << AFM_SENS_ROW;
+        if (is_set && !st.sens_from_boot) {
+            st.saved_sens = st.sens_req;
+            st.cfg_dirty = 1u;
+            st.cfg_tries = 0u;
+        }
+    } else if (is_set) {
+        st.list_dirty_mask |= 1u << AFM_SENS_ROW;
+    }
+    if (is_set) st.sens_apply_active = 0u;
     advance_idle();
 }
 
@@ -435,7 +528,7 @@ static int consume(const FxServiceReply *r) {
     if (st.phase >= PH_CFG_BIND && st.phase <= PH_CFG_WR_CLOSE) { consume_cfg(r); return 1; }
     if (r->result == FX_BUSY && st.retries++ < 3u) return 1;
     st.retries = 0u;
-    if (st.phase >= PH_SCAN && st.phase <= PH_STATUS && st.phase != PH_UPDATE_LIST && service_lost(r)) return 1;
+    if (st.phase >= PH_SCAN && st.phase <= PH_SENS_GET && st.phase != PH_UPDATE_LIST && service_lost(r)) return 1;
     switch (st.phase) {
     case PH_OPEN_MENU:
         if (r->result != FX_OK || !r->value[0]) return 0;
@@ -446,25 +539,29 @@ static int consume(const FxServiceReply *r) {
     case PH_REG_ROW:
         if (r->result != FX_OK || !r->value[0] || r->value[0] > UINT32_MAX) return 0;
         st.handles[st.reg_idx++] = (uint32_t)r->value[0];
-        if (st.reg_idx < AF_MODELS_SLOTS) return 1;
-        st.list_dirty_mask = (1u << AF_MODELS_SLOTS) - 1u;
+        if (st.reg_idx < AFM_TOTAL_ROWS) return 1;
+        st.list_dirty_mask = (1u << AFM_TOTAL_ROWS) - 1u;
         st.phase = PH_CFG_BIND;
         return 1;
     case PH_OPEN_SVC:
         st.svc = (r->result == FX_OK && r->value[0]) ? r->value[0] : 0u;
         st.refresh_due = st.now + AFM_REFRESH_MS;
         if (st.svc) {
-            st.phase = st.apply_active ? PH_APPLY : st.scanned ? PH_STATUS : PH_SCAN;
+            st.phase = st.apply_active ? PH_APPLY :
+                       st.sens_apply_active ? PH_SENS_SET :
+                       st.scanned ? PH_STATUS : PH_SCAN;
         } else {
-            if (st.apply_active) st.list_dirty_mask |= 1u << st.apply_slot; /* take the mark off the refused choice */
+            if (st.apply_active) st.list_dirty_mask |= 1u << st.apply_slot;
+            if (st.sens_apply_active) st.list_dirty_mask |= 1u << AFM_SENS_ROW;
             st.apply_active = st.apply_again = 0u;
+            st.sens_apply_active = st.sens_apply_again = 0u;
             advance_idle();
         }
         return 1;
     case PH_CLOSE_SVC:
         st.svc = 0u;
         st.refresh_due = st.now + AFM_REFRESH_MS;
-        if (st.apply_active) st.phase = PH_OPEN_SVC;
+        if (st.apply_active || st.sens_apply_active) st.phase = PH_OPEN_SVC;
         else advance_idle();
         return 1;
     case PH_SCAN:
@@ -511,14 +608,33 @@ static int consume(const FxServiceReply *r) {
     case PH_STATUS:
         consume_status(r);
         return 1;
+    case PH_SENS_SET:
+        consume_sens(r, 1);
+        return 1;
+    case PH_SENS_GET:
+        consume_sens(r, 0);
+        return 1;
     case PH_POLL: {
         const uint32_t s = st.poll_slot;
-        st.poll_slot = (st.poll_slot + 1u) % AF_MODELS_SLOTS;
+        st.poll_slot = (st.poll_slot + 1u) % AFM_TOTAL_ROWS;
         if (r->result == FX_EMPTY) { advance_idle(); return 1; }
         if (r->result != FX_OK || r->bytes != sizeof(FxZ63Menu2Event)) { advance_idle(); return 1; }
         FxZ63Menu2Event ev;
         __builtin_memcpy(&ev, r->data, sizeof(ev));
         if (ev.handle != st.handles[s] || ev.event != 1u || ev.reserved) { advance_idle(); return 1; }
+        if (s == AFM_SENS_ROW) {
+            if (ev.value < AF_MODELS_SENS_COUNT) {
+                st.sens_boot_pending = 0u;
+                st.sens_apply_again = 0u;
+                st.sens_req = ev.value;
+                st.sens_from_boot = 0u;
+                st.sens_apply_active = 1u;
+                st.phase = st.svc ? PH_SENS_SET : PH_OPEN_SVC;
+                return 1;
+            }
+            advance_idle();
+            return 1;
+        }
         const uint32_t n = st.slot_count[s];
         if (ev.value == 1u + n) {
             st.scanned = 0u;
